@@ -128,12 +128,13 @@ Commands:
   health             Check server /healthz
   me                 Show authenticated actor & principal
   actors             List registered actors
-  project            create | list | get | update
-  label              create | list
+  project            create | list | get | update | delete
+  label              create | list | update | delete
   task               create | query | get | patch | complete | reopen | assign |
-                     unassign | move | delete | comment | events | wait |
+                     unassign | move | delete | restore | bulk-complete |
+                     comment | comment-edit | comment-delete | events | wait |
                      label-add | label-rm | dep-add | dep-rm
-  ref                upsert | lookup`)
+  ref                upsert | lookup | list | delete`)
 }
 
 func newSubFlagSet(name string, opts *cliOptions, stderr io.Writer) *flag.FlagSet {
@@ -194,8 +195,15 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
 			isBool = true
 		}
-		if hasEq || isBool {
+		if hasEq {
 			flagArgs = append(flagArgs, a)
+		} else if isBool {
+			if i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
+				flagArgs = append(flagArgs, a+"="+strings.ToLower(args[i+1]))
+				i++
+			} else {
+				flagArgs = append(flagArgs, a)
+			}
 		} else {
 			flagArgs = append(flagArgs, a)
 			if i+1 < len(args) {
@@ -316,7 +324,7 @@ func runActors(ctx context.Context, opts *cliOptions, newClient func() *client.C
 
 func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene project <create|list|get|update> [flags]")
+		fmt.Fprintln(stderr, "usage: convene project <create|list|get|update|delete> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -436,6 +444,32 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 		printProject(stdout, proj)
 		return 0
 
+	case "delete":
+		fs := newSubFlagSet("project delete", opts, stderr)
+		var id string
+		fs.StringVar(&id, "id", "", "Project ID or key")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if id == "" && len(pos) > 0 {
+			id = pos[0]
+		}
+		if strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "error: project ID or key is required")
+			return 2
+		}
+		raw, err := newClient().DeleteProject(ctx, id)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		fmt.Fprintf(stdout, "deleted project %s\n", id)
+		return 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown project subcommand %q\n", sub)
 		return 2
@@ -444,7 +478,7 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 
 func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene label <create|list> [flags]")
+		fmt.Fprintln(stderr, "usage: convene label <create|list|update|delete> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -505,6 +539,79 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 		}
 		return 0
 
+	case "update":
+		fs := newSubFlagSet("label update", opts, stderr)
+		var (
+			id         string
+			name       optStringFlag
+			color      optStringFlag
+			clearColor bool
+		)
+		fs.StringVar(&id, "id", "", "Label ID or name")
+		fs.Var(&name, "name", "Updated label name")
+		fs.Var(&color, "color", "Updated label color")
+		fs.BoolVar(&clearColor, "clear-color", false, "Clear label color")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if id == "" && len(pos) > 0 {
+			id = pos[0]
+		}
+		if strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "error: label ID or name is required")
+			return 2
+		}
+		patch := map[string]any{}
+		if name.set {
+			patch["name"] = name.val
+		}
+		if clearColor {
+			patch["color"] = nil
+		} else if color.set {
+			patch["color"] = color.val
+		}
+		if len(patch) == 0 {
+			fmt.Fprintln(stderr, "error: --name, --color, or --clear-color is required")
+			return 2
+		}
+		lbl, raw, err := newClient().UpdateLabel(ctx, id, patch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		fmt.Fprintf(stdout, "%s\t%s\n", lbl.ID, lbl.Name)
+		return 0
+
+	case "delete":
+		fs := newSubFlagSet("label delete", opts, stderr)
+		var id string
+		fs.StringVar(&id, "id", "", "Label ID or name")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if id == "" && len(pos) > 0 {
+			id = pos[0]
+		}
+		if strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "error: label ID or name is required")
+			return 2
+		}
+		raw, err := newClient().DeleteLabel(ctx, id)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		fmt.Fprintf(stdout, "deleted label %s\n", id)
+		return 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown label subcommand %q\n", sub)
 		return 2
@@ -513,7 +620,7 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 
 func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene task <create|query|get|patch|complete|reopen|assign|unassign|move|delete|comment|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
+		fmt.Fprintln(stderr, "usage: convene task <create|query|get|patch|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -524,6 +631,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		fs := newSubFlagSet("task create", opts, stderr)
 		var (
 			project  string
+			parent   optStringFlag
 			title    string
 			desc     string
 			status   string
@@ -536,6 +644,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			idemKey  string
 		)
 		fs.StringVar(&project, "project", "", "Project ID or key (required)")
+		fs.Var(&parent, "parent", "Parent task reference (UUID, TASK-n, #n)")
 		fs.StringVar(&title, "title", "", "Task title (required)")
 		fs.StringVar(&desc, "description", "", "Task description")
 		fs.StringVar(&status, "status", "", "Initial status (backlog|todo|in_progress|done|cancelled)")
@@ -559,6 +668,9 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			Description: desc,
 			Status:      status,
 			Labels:      labels,
+		}
+		if parent.set {
+			in.ParentTaskID = &parent.val
 		}
 		if priority.set {
 			in.Priority = &priority.val
@@ -589,26 +701,42 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 	case "query":
 		fs := newSubFlagSet("task query", opts, stderr)
 		var (
-			project    string
-			statuses   stringSliceFlag
-			priorities int64SliceFlag
-			tags       stringSliceFlag
-			tagMode    string
-			assignee   string
-			assigneeMe bool
-			unassigned bool
-			due        string
-			dueBefore  optTimestampFlag
-			dueAfter   optTimestampFlag
-			blocked    optBoolFlag
-			query      string
-			sortExpr   string
-			order      string
-			limit      int
-			cursor     string
+			project         string
+			parent          string
+			topLevelOnly    bool
+			statuses        stringSliceFlag
+			includeClosed   bool
+			includeDeferred bool
+			includeDeleted  bool
+			priorities      int64SliceFlag
+			tags            stringSliceFlag
+			tagMode         string
+			assignee        string
+			assigneeMe      bool
+			unassigned      bool
+			due             string
+			dueBefore       optTimestampFlag
+			dueAfter        optTimestampFlag
+			startBefore     optTimestampFlag
+			startAfter      optTimestampFlag
+			tz              string
+			blocked         optBoolFlag
+			deferred        optBoolFlag
+			ready           optBoolFlag
+			query           string
+			sortExpr        string
+			order           string
+			limit           int
+			cursor          string
+			includes        stringSliceFlag
 		)
 		fs.StringVar(&project, "project", "", "Filter by project ID or key")
+		fs.StringVar(&parent, "parent", "", "Filter by parent task reference")
+		fs.BoolVar(&topLevelOnly, "top-level-only", false, "Only return tasks without a parent")
 		fs.Var(&statuses, "status", "Filter by status (repeatable)")
+		fs.BoolVar(&includeClosed, "include-closed", false, "Include done and cancelled tasks")
+		fs.BoolVar(&includeDeferred, "include-deferred", false, "Include future-deferred tasks (start_at > now)")
+		fs.BoolVar(&includeDeleted, "include-deleted", false, "Include soft-deleted tasks")
 		fs.Var(&priorities, "priority", "Filter by priority 0-4 (repeatable)")
 		fs.Var(&tags, "tag", "Filter by label name (repeatable)")
 		fs.StringVar(&tagMode, "tag-mode", "", "Tag match mode: any | all")
@@ -618,31 +746,44 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		fs.StringVar(&due, "due", "", "Due filter: overdue | today | week | month")
 		fs.Var(&dueBefore, "due-before", "Due before timestamp (epoch ms or RFC3339)")
 		fs.Var(&dueAfter, "due-after", "Due after timestamp (epoch ms or RFC3339)")
+		fs.Var(&startBefore, "start-before", "Start before timestamp (epoch ms or RFC3339)")
+		fs.Var(&startAfter, "start-after", "Start after timestamp (epoch ms or RFC3339)")
+		fs.StringVar(&tz, "tz", "", "IANA timezone for due windows (default UTC)")
 		fs.Var(&blocked, "blocked", "Filter by blocked state (true|false)")
+		fs.Var(&deferred, "deferred", "Filter by deferred state (true|false)")
+		fs.Var(&ready, "ready", "Filter by ready state (true|false)")
 		fs.StringVar(&query, "q", "", "FTS5 search query")
 		fs.StringVar(&query, "query", "", "Alias for --q")
 		fs.StringVar(&sortExpr, "sort", "", "Sort expression (e.g. position:asc, number:asc)")
 		fs.StringVar(&order, "order", "", "Sort direction (asc|desc)")
 		fs.IntVar(&limit, "limit", 0, "Max results per page")
 		fs.StringVar(&cursor, "cursor", "", "Pagination cursor")
+		fs.Var(&includes, "include", "Include: labels, dependencies, external_refs, subtasks (repeatable or comma-separated)")
 		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
 			return code
 		}
 		in := client.TaskQueryInput{
-			ProjectID:  project,
-			Statuses:   statuses,
-			Priorities: priorities,
-			Tags:       tags,
-			TagMode:    tagMode,
-			AssigneeID: assignee,
-			AssigneeMe: assigneeMe,
-			Unassigned: unassigned,
-			Due:        due,
-			Query:      query,
-			Sort:       sortExpr,
-			Order:      order,
-			Limit:      limit,
-			Cursor:     cursor,
+			ProjectID:       project,
+			ParentTaskID:    parent,
+			TopLevelOnly:    topLevelOnly,
+			Statuses:        statuses,
+			IncludeClosed:   includeClosed,
+			IncludeDeferred: includeDeferred,
+			IncludeDeleted:  includeDeleted,
+			Priorities:      priorities,
+			Tags:            tags,
+			TagMode:         tagMode,
+			AssigneeID:      assignee,
+			AssigneeMe:      assigneeMe,
+			Unassigned:      unassigned,
+			Due:             due,
+			TZ:              tz,
+			Query:           query,
+			Sort:            sortExpr,
+			Order:           order,
+			Limit:           limit,
+			Cursor:          cursor,
+			Include:         includes,
 		}
 		if dueBefore.set {
 			in.DueBefore = &dueBefore.val
@@ -650,8 +791,20 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if dueAfter.set {
 			in.DueAfter = &dueAfter.val
 		}
+		if startBefore.set {
+			in.StartBefore = &startBefore.val
+		}
+		if startAfter.set {
+			in.StartAfter = &startAfter.val
+		}
 		if blocked.set {
 			in.Blocked = &blocked.val
+		}
+		if deferred.set {
+			in.Deferred = &deferred.val
+		}
+		if ready.set {
+			in.Ready = &ready.val
 		}
 		res, raw, err := newClient().QueryTasks(ctx, in)
 		if err != nil {
@@ -672,7 +825,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 	case "get":
 		fs := newSubFlagSet("task get", opts, stderr)
 		var includes stringSliceFlag
-		fs.Var(&includes, "include", "Include: labels, dependencies, external_refs (repeatable or comma-separated)")
+		fs.Var(&includes, "include", "Include: labels, dependencies, external_refs, subtasks (repeatable or comma-separated)")
 		pos, code := parseMixed(fs, subArgs, opts, stderr)
 		if code != 0 {
 			return code
@@ -695,20 +848,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 	case "patch":
 		fs := newSubFlagSet("task patch", opts, stderr)
 		var (
-			ifMatch  string
-			title    optStringFlag
-			desc     optStringFlag
-			status   optStringFlag
-			priority optInt64Flag
-			assignee optStringFlag
-			unassign bool
-			dueAt    optTimestampFlag
-			clearDue bool
-			startAt  optTimestampFlag
-			clearSt  bool
-			position optFloat64Flag
+			ifMatch     string
+			parent      optStringFlag
+			clearParent bool
+			title       optStringFlag
+			desc        optStringFlag
+			status      optStringFlag
+			priority    optInt64Flag
+			assignee    optStringFlag
+			unassign    bool
+			dueAt       optTimestampFlag
+			clearDue    bool
+			startAt     optTimestampFlag
+			clearSt     bool
+			position    optFloat64Flag
 		)
 		fs.StringVar(&ifMatch, "if-match", "", "Expected version ETag (auto-fetched if omitted)")
+		fs.Var(&parent, "parent", "New parent task reference")
+		fs.BoolVar(&clearParent, "clear-parent", false, "Clear parent_task_id")
 		fs.Var(&title, "title", "New title")
 		fs.Var(&desc, "description", "New description")
 		fs.Var(&status, "status", "New status")
@@ -729,6 +886,11 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			return 2
 		}
 		patch := map[string]any{}
+		if clearParent || (parent.set && strings.TrimSpace(parent.val) == "") {
+			patch["parent_task_id"] = nil
+		} else if parent.set {
+			patch["parent_task_id"] = parent.val
+		}
 		if title.set {
 			patch["title"] = title.val
 		}
@@ -949,13 +1111,76 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		fmt.Fprintf(stdout, "deleted %s (v%d)\n", task.ReadableID, task.Version)
 		return 0
 
+	case "restore":
+		fs := newSubFlagSet("task restore", opts, stderr)
+		var ifMatch string
+		fs.StringVar(&ifMatch, "if-match", "", "Expected version ETag (auto-fetched if omitted)")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if len(pos) == 0 {
+			fmt.Fprintln(stderr, "error: task reference is required")
+			return 2
+		}
+		task, raw, err := newClient().RestoreTask(ctx, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		printTask(stdout, task)
+		return 0
+
+	case "bulk-complete":
+		fs := newSubFlagSet("task bulk-complete", opts, stderr)
+		var itemSpecs stringSliceFlag
+		fs.Var(&itemSpecs, "item", "Task spec ref[:version] (repeatable)")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		itemSpecs = append(itemSpecs, pos...)
+		if len(itemSpecs) == 0 {
+			fmt.Fprintln(stderr, "error: at least one task ref[:version] is required")
+			return 2
+		}
+		items := make([]client.BulkCompleteItem, 0, len(itemSpecs))
+		for _, spec := range itemSpecs {
+			ref, ver := parseBulkCompleteSpec(spec)
+			items = append(items, client.BulkCompleteItem{
+				Ref:     ref,
+				IfMatch: ver,
+			})
+		}
+		res, raw, err := newClient().BulkCompleteTasks(ctx, items)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		for _, r := range res.Results {
+			if r.OK && r.Task != nil {
+				fmt.Fprintf(stdout, "[%d] ok %s -> %s (v%d)\n", r.Index, r.Task.ReadableID, r.Task.Status, r.Task.Version)
+			} else if r.Error != nil {
+				fmt.Fprintf(stdout, "[%d] error (%d %s): %s\n", r.Index, r.Status, r.Error.Code, r.Error.Detail)
+			}
+		}
+		return 0
+
 	case "comment":
 		fs := newSubFlagSet("task comment", opts, stderr)
 		var (
-			body    string
-			idemKey string
+			body          string
+			parentEventID optInt64Flag
+			idemKey       string
 		)
 		fs.StringVar(&body, "body", "", "Comment body (required)")
+		fs.Var(&parentEventID, "parent-event-id", "Optional parent comment event ID for threaded reply")
 		fs.StringVar(&idemKey, "idempotency-key", "", "Optional Idempotency-Key header")
 		pos, code := parseMixed(fs, subArgs, opts, stderr)
 		if code != 0 {
@@ -972,7 +1197,11 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: --body is required")
 			return 2
 		}
-		ev, raw, err := newClient().AddComment(ctx, pos[0], body, idemKey)
+		var parentPtr *int64
+		if parentEventID.set {
+			parentPtr = &parentEventID.val
+		}
+		ev, raw, err := newClient().AddCommentReply(ctx, pos[0], body, parentPtr, idemKey)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
@@ -981,6 +1210,80 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			return 0
 		}
 		printEvent(stdout, ev)
+		return 0
+
+	case "comment-edit":
+		fs := newSubFlagSet("task comment-edit", opts, stderr)
+		var (
+			eventID optInt64Flag
+			body    string
+		)
+		fs.Var(&eventID, "event-id", "Comment event ID")
+		fs.StringVar(&body, "body", "", "Updated comment body (required)")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if len(pos) == 0 {
+			fmt.Fprintln(stderr, "error: task reference is required")
+			return 2
+		}
+		if !eventID.set && len(pos) > 1 {
+			if err := eventID.Set(pos[1]); err != nil {
+				fmt.Fprintf(stderr, "error: invalid event ID %q\n", pos[1])
+				return 2
+			}
+		}
+		if !eventID.set || eventID.val <= 0 {
+			fmt.Fprintln(stderr, "error: comment event ID is required")
+			return 2
+		}
+		if strings.TrimSpace(body) == "" {
+			fmt.Fprintln(stderr, "error: --body is required")
+			return 2
+		}
+		ev, raw, err := newClient().UpdateComment(ctx, pos[0], eventID.val, body)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		printEvent(stdout, ev)
+		return 0
+
+	case "comment-delete":
+		fs := newSubFlagSet("task comment-delete", opts, stderr)
+		var eventID optInt64Flag
+		fs.Var(&eventID, "event-id", "Comment event ID")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if len(pos) == 0 {
+			fmt.Fprintln(stderr, "error: task reference is required")
+			return 2
+		}
+		if !eventID.set && len(pos) > 1 {
+			if err := eventID.Set(pos[1]); err != nil {
+				fmt.Fprintf(stderr, "error: invalid event ID %q\n", pos[1])
+				return 2
+			}
+		}
+		if !eventID.set || eventID.val <= 0 {
+			fmt.Fprintln(stderr, "error: comment event ID is required")
+			return 2
+		}
+		raw, err := newClient().DeleteComment(ctx, pos[0], eventID.val)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		fmt.Fprintf(stdout, "deleted comment %d on %s\n", eventID.val, pos[0])
 		return 0
 
 	case "events":
@@ -1189,7 +1492,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 
 func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene ref <upsert|lookup> [flags]")
+		fmt.Fprintln(stderr, "usage: convene ref <upsert|lookup|list|delete> [flags]")
 		return 2
 	}
 	sub := args[0]
@@ -1270,6 +1573,68 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 		fmt.Fprintf(stdout, "%s:%s -> %s %s\n", ref.Provider, ref.ExternalID, ref.EntityType, ref.EntityID)
 		return 0
 
+	case "list":
+		fs := newSubFlagSet("ref list", opts, stderr)
+		var (
+			entityType string
+			entityID   string
+		)
+		fs.StringVar(&entityType, "entity-type", "task", "Entity type: task | project")
+		fs.StringVar(&entityID, "entity-id", "", "Entity ID or ref (required)")
+		pos, code := parseMixed(fs, subArgs, opts, stderr)
+		if code != 0 {
+			return code
+		}
+		if entityID == "" && len(pos) > 0 {
+			entityID = pos[0]
+		}
+		if strings.TrimSpace(entityID) == "" {
+			fmt.Fprintln(stderr, "error: --entity-id is required")
+			return 2
+		}
+		refs, raw, err := newClient().ListExternalRefs(ctx, entityType, entityID)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		for _, r := range refs {
+			fmt.Fprintf(stdout, "%s:%s -> %s %s\n", r.Provider, r.ExternalID, r.EntityType, r.EntityID)
+		}
+		return 0
+
+	case "delete":
+		fs := newSubFlagSet("ref delete", opts, stderr)
+		var (
+			entityType string
+			entityID   string
+			provider   string
+			externalID string
+		)
+		fs.StringVar(&entityType, "entity-type", "task", "Entity type: task | project")
+		fs.StringVar(&entityID, "entity-id", "", "Entity ID or ref (required)")
+		fs.StringVar(&provider, "provider", "", "External provider (required)")
+		fs.StringVar(&externalID, "external-id", "", "External ID (required)")
+		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
+			return code
+		}
+		if strings.TrimSpace(entityID) == "" || strings.TrimSpace(provider) == "" || strings.TrimSpace(externalID) == "" {
+			fmt.Fprintln(stderr, "error: --entity-id, --provider, and --external-id are required")
+			return 2
+		}
+		raw, err := newClient().DeleteExternalRef(ctx, entityType, entityID, provider, externalID)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if opts.output == "json" {
+			writeJSONOutput(raw, stdout)
+			return 0
+		}
+		fmt.Fprintf(stdout, "deleted ref %s:%s from %s %s\n", provider, externalID, entityType, entityID)
+		return 0
+
 	default:
 		fmt.Fprintf(stderr, "error: unknown ref subcommand %q\n", sub)
 		return 2
@@ -1297,9 +1662,26 @@ func printTask(w io.Writer, t client.Task) {
 		t.ReadableID, t.Status, t.Priority, t.Version, assignee, t.Title, blocked)
 }
 
+func parseBulkCompleteSpec(spec string) (ref string, ifMatch string) {
+	idx := strings.LastIndex(spec, ":")
+	if idx > 0 && idx < len(spec)-1 {
+		suffix := strings.TrimSpace(spec[idx+1:])
+		if client.NormalizeIfMatch(suffix) != suffix || strings.HasPrefix(suffix, "v") || strings.HasPrefix(suffix, "V") {
+			return spec[:idx], suffix
+		}
+		if _, err := strconv.ParseInt(suffix, 10, 64); err == nil {
+			return spec[:idx], suffix
+		}
+	}
+	return spec, ""
+}
+
 func printTaskDetailed(w io.Writer, t client.Task) {
 	printTask(w, t)
 	fmt.Fprintf(w, "id=%s project=%s pos=%.2f\n", t.ID, t.ProjectID, t.Position)
+	if t.ParentTaskID != nil {
+		fmt.Fprintf(w, "parent_task_id=%s\n", *t.ParentTaskID)
+	}
 	if t.Description != "" {
 		fmt.Fprintf(w, "description: %s\n", t.Description)
 	}
@@ -1316,6 +1698,20 @@ func printTaskDetailed(w io.Writer, t client.Task) {
 			deps = append(deps, fmt.Sprintf("%s(%s)", d.ReadableID, d.Status))
 		}
 		fmt.Fprintf(w, "dependencies: %s\n", strings.Join(deps, ", "))
+	}
+	if len(t.Dependents) > 0 {
+		deps := make([]string, 0, len(t.Dependents))
+		for _, d := range t.Dependents {
+			deps = append(deps, fmt.Sprintf("%s(%s)", d.ReadableID, d.Status))
+		}
+		fmt.Fprintf(w, "dependents: %s\n", strings.Join(deps, ", "))
+	}
+	if len(t.Subtasks) > 0 {
+		subs := make([]string, 0, len(t.Subtasks))
+		for _, sub := range t.Subtasks {
+			subs = append(subs, fmt.Sprintf("%s(%s)", sub.ReadableID, sub.Status))
+		}
+		fmt.Fprintf(w, "subtasks: %s\n", strings.Join(subs, ", "))
 	}
 	if len(t.ExternalRefs) > 0 {
 		for _, r := range t.ExternalRefs {

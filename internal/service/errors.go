@@ -11,6 +11,8 @@ var (
 	ErrValidation           = errors.New("validation error")
 	ErrConflict             = errors.New("conflict")
 	ErrDependencyCycle      = errors.New("dependency cycle detected")
+	ErrHierarchyCycle       = errors.New("hierarchy cycle detected")
+	ErrShuttingDown         = errors.New("server shutting down")
 	ErrPreconditionRequired = errors.New("precondition required")
 	ErrIdempotencyMismatch  = errors.New("idempotency key payload mismatch")
 )

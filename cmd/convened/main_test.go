@@ -262,3 +262,128 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 		t.Fatal("in-flight /wait did not terminate promptly after BaseContext cancellation")
 	}
 }
+
+func TestGracefulShutdownWaitReturns503ShuttingDown(t *testing.T) {
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	defer shutdownCancel()
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+
+	dbPath := filepath.Join(t.TempDir(), "wait-503.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatalf("store.Migrate: %v", err)
+	}
+
+	brk := broker.New()
+	svc := service.NewWithShutdown(st, brk, shutdownCtx.Done())
+	api := httpapi.NewServer(st, svc, identity.Config{Tailscale: true})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	httpSrv := newHTTPServer(connCtx, ln.Addr().String(), api)
+	go func() {
+		_ = httpSrv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer sCancel()
+		_ = httpSrv.Shutdown(sCtx)
+	})
+
+	baseURL := "http://" + ln.Addr().String()
+	doReq := func(method, path string, body any) *http.Response {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req, err := http.NewRequest(method, baseURL+path, &buf)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Tailscale-User-Login", "alice@example.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s %s): %v", method, path, err)
+		}
+		return resp
+	}
+
+	pResp := doReq(http.MethodPost, "/api/v1/projects", map[string]any{"key": "S503", "name": "Shutdown 503"})
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project status = %d", pResp.StatusCode)
+	}
+
+	tResp := doReq(http.MethodPost, "/api/v1/tasks", map[string]any{"project_id": "S503", "title": "Wait 503"})
+	var task service.TaskView
+	_ = json.NewDecoder(tResp.Body).Decode(&task)
+	tResp.Body.Close()
+
+	type waitResult struct {
+		status     int
+		retryAfter string
+		ct         string
+		prob       httpapi.Problem
+		err        error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks/"+task.ReadableID+"/wait",
+			bytes.NewBufferString(`{"after": 100, "timeout_ms": 30000}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Tailscale-User-Login", "alice@example.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			waitCh <- waitResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		var prob httpapi.Problem
+		_ = json.NewDecoder(resp.Body).Decode(&prob)
+		waitCh <- waitResult{
+			status:     resp.StatusCode,
+			retryAfter: resp.Header.Get("Retry-After"),
+			ct:         resp.Header.Get("Content-Type"),
+			prob:       prob,
+		}
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	shutdownCancel()
+
+	select {
+	case res := <-waitCh:
+		if res.err != nil {
+			t.Fatalf("wait request error: %v", res.err)
+		}
+		if res.status != http.StatusServiceUnavailable {
+			t.Fatalf("wait status = %d, want 503", res.status)
+		}
+		if res.retryAfter != "2" {
+			t.Fatalf("Retry-After = %q, want 2", res.retryAfter)
+		}
+		if res.prob.Code != "shutting_down" {
+			t.Fatalf("problem code = %q, want shutting_down (prob=%+v)", res.prob.Code, res.prob)
+		}
+		if res.prob.Hint != "Server is shutting down; retry POST /api/v1/tasks/{ref}/wait from your last seen after event ID with backoff." {
+			t.Fatalf("unexpected hint: %q", res.prob.Hint)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 503 shutting_down response")
+	}
+
+	sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer sCancel()
+	if err := httpSrv.Shutdown(sCtx); err != nil {
+		t.Fatalf("Shutdown error: %v", err)
+	}
+	connCancel()
+}

@@ -21,7 +21,7 @@ SELECT *
 FROM external_refs
 WHERE provider = ? AND external_id = ? AND entity_type = ?;
 
--- name: DeleteExternalRef :exec
+-- name: DeleteExternalRef :execrows
 DELETE FROM external_refs
 WHERE entity_type = ? AND entity_id = ? AND provider = ? AND external_id = ?;
 

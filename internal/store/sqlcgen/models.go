@@ -16,15 +16,18 @@ type Actor struct {
 }
 
 type Event struct {
-	ID         int64   `json:"id"`
-	Type       string  `json:"type"`
-	EntityType string  `json:"entity_type"`
-	EntityID   string  `json:"entity_id"`
-	TaskID     *string `json:"task_id"`
-	ActorID    string  `json:"actor_id"`
-	Category   string  `json:"category"`
-	Payload    string  `json:"payload"`
-	CreatedAt  int64   `json:"created_at"`
+	ID            int64   `json:"id"`
+	Type          string  `json:"type"`
+	EntityType    string  `json:"entity_type"`
+	EntityID      string  `json:"entity_id"`
+	TaskID        *string `json:"task_id"`
+	ActorID       string  `json:"actor_id"`
+	Category      string  `json:"category"`
+	Payload       string  `json:"payload"`
+	CreatedAt     int64   `json:"created_at"`
+	ParentEventID *int64  `json:"parent_event_id"`
+	EditedAt      *int64  `json:"edited_at"`
+	DeletedAt     *int64  `json:"deleted_at"`
 }
 
 type ExternalRef struct {
@@ -80,24 +83,25 @@ type Project struct {
 }
 
 type Task struct {
-	ID          string  `json:"id"`
-	Number      int64   `json:"number"`
-	ProjectID   string  `json:"project_id"`
-	Title       string  `json:"title"`
-	Description string  `json:"description"`
-	Status      string  `json:"status"`
-	Priority    int64   `json:"priority"`
-	AssigneeID  *string `json:"assignee_id"`
-	DueAt       *int64  `json:"due_at"`
-	StartAt     *int64  `json:"start_at"`
-	Position    float64 `json:"position"`
-	Version     int64   `json:"version"`
-	CreatedBy   string  `json:"created_by"`
-	UpdatedBy   string  `json:"updated_by"`
-	CreatedAt   int64   `json:"created_at"`
-	UpdatedAt   int64   `json:"updated_at"`
-	CompletedAt *int64  `json:"completed_at"`
-	DeletedAt   *int64  `json:"deleted_at"`
+	ID           string  `json:"id"`
+	Number       int64   `json:"number"`
+	ProjectID    string  `json:"project_id"`
+	Title        string  `json:"title"`
+	Description  string  `json:"description"`
+	Status       string  `json:"status"`
+	Priority     int64   `json:"priority"`
+	AssigneeID   *string `json:"assignee_id"`
+	DueAt        *int64  `json:"due_at"`
+	StartAt      *int64  `json:"start_at"`
+	Position     float64 `json:"position"`
+	Version      int64   `json:"version"`
+	CreatedBy    string  `json:"created_by"`
+	UpdatedBy    string  `json:"updated_by"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+	CompletedAt  *int64  `json:"completed_at"`
+	DeletedAt    *int64  `json:"deleted_at"`
+	ParentTaskID *string `json:"parent_task_id"`
 }
 
 type TaskDependency struct {

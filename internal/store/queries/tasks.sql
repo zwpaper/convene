@@ -6,11 +6,11 @@ RETURNING last;
 
 -- name: CreateTask :one
 INSERT INTO tasks (
-    id, number, project_id, title, description, status, priority,
+    id, number, project_id, parent_task_id, title, description, status, priority,
     assignee_id, due_at, start_at, position, version,
     created_by, updated_by, created_at, updated_at, completed_at
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, 1,
     ?, ?, ?, ?, ?
 )
@@ -25,9 +25,13 @@ SELECT * FROM tasks WHERE id = ?;
 -- name: GetTaskByNumber :one
 SELECT * FROM tasks WHERE number = ? AND deleted_at IS NULL;
 
+-- name: GetTaskByNumberIncludeDeleted :one
+SELECT * FROM tasks WHERE number = ?;
+
 -- name: UpdateTaskOCC :one
 UPDATE tasks
 SET
+    parent_task_id = ?,
     title = ?,
     description = ?,
     status = ?,
@@ -51,6 +55,16 @@ SET
     updated_at = ?,
     version = version + 1
 WHERE id = ? AND version = ? AND deleted_at IS NULL
+RETURNING *;
+
+-- name: RestoreTask :one
+UPDATE tasks
+SET
+    deleted_at = NULL,
+    version = version + 1,
+    updated_by = ?,
+    updated_at = ?
+WHERE id = ? AND version = ? AND deleted_at IS NOT NULL
 RETURNING *;
 
 -- name: GetMaxTaskPosition :one
@@ -87,11 +101,23 @@ ON CONFLICT(name) DO UPDATE SET
     color = COALESCE(excluded.color, labels.color)
 RETURNING *;
 
+-- name: GetLabelByID :one
+SELECT * FROM labels WHERE id = ?;
+
 -- name: GetLabelByName :one
 SELECT * FROM labels WHERE name = ?;
 
 -- name: ListLabels :many
 SELECT * FROM labels ORDER BY name ASC;
+
+-- name: UpdateLabel :one
+UPDATE labels
+SET name = ?, color = ?
+WHERE id = ?
+RETURNING *;
+
+-- name: DeleteLabel :execrows
+DELETE FROM labels WHERE id = ?;
 
 -- name: AttachTaskLabel :execrows
 INSERT INTO task_labels (task_id, label_id) VALUES (?, ?)
@@ -158,3 +184,30 @@ SELECT EXISTS (
       AND dep.deleted_at IS NULL
       AND dep.status NOT IN ('done', 'cancelled')
 ) AS is_blocked;
+
+-- name: CheckParentTaskCycle :one
+WITH RECURSIVE ancestors AS (
+    SELECT t.parent_task_id AS id
+    FROM tasks t
+    WHERE t.id = sqlc.arg(parent_task_id)
+      AND t.parent_task_id IS NOT NULL
+    UNION
+    SELECT t.parent_task_id AS id
+    FROM tasks t
+    JOIN ancestors a ON t.id = a.id
+    WHERE t.parent_task_id IS NOT NULL
+)
+SELECT EXISTS (
+    SELECT 1
+    WHERE CAST(sqlc.arg(task_id) AS TEXT) = CAST(sqlc.arg(parent_task_id) AS TEXT)
+    UNION ALL
+    SELECT 1
+    FROM ancestors
+    WHERE id = sqlc.arg(task_id)
+) AS has_cycle;
+
+-- name: ListSubtasks :many
+SELECT *
+FROM tasks
+WHERE parent_task_id = ? AND deleted_at IS NULL
+ORDER BY position ASC, number ASC;

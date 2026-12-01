@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
@@ -31,23 +32,33 @@ const blockedSubquery = `EXISTS (
 
 // TaskQuery defines dynamic filter, search, sort, and keyset pagination parameters.
 type TaskQuery struct {
-	ProjectID  string   `json:"project_id,omitempty"`
-	Statuses   []string `json:"statuses,omitempty"`
-	Priorities []int64  `json:"priorities,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	TagMode    string   `json:"tag_mode,omitempty"` // "all" | "any"
-	AssigneeID string   `json:"assignee_id,omitempty"`
-	Unassigned bool     `json:"unassigned,omitempty"`
-	Due        string   `json:"due,omitempty"` // "overdue" | "today" | "week" | "month"
-	DueBefore  *int64   `json:"due_before,omitempty"`
-	DueAfter   *int64   `json:"due_after,omitempty"`
-	Blocked    *bool    `json:"blocked,omitempty"`
-	Query      string   `json:"query,omitempty"`
-	Sort       string   `json:"sort,omitempty"`  // created_at|updated_at|due_at|priority|position|number[:asc|desc]
-	Order      string   `json:"order,omitempty"` // asc|desc
-	Limit      int      `json:"limit,omitempty"`
-	Cursor     string   `json:"cursor,omitempty"`
-	Now        *int64   `json:"-"`
+	ProjectID       string   `json:"project_id,omitempty"`
+	ParentTaskID    string   `json:"parent_task_id,omitempty"`
+	TopLevelOnly    bool     `json:"top_level_only,omitempty"`
+	Statuses        []string `json:"statuses,omitempty"`
+	IncludeClosed   bool     `json:"include_closed,omitempty"`
+	IncludeDeferred bool     `json:"include_deferred,omitempty"`
+	IncludeDeleted  bool     `json:"include_deleted,omitempty"`
+	Priorities      []int64  `json:"priorities,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	TagMode         string   `json:"tag_mode,omitempty"` // "all" | "any"
+	AssigneeID      string   `json:"assignee_id,omitempty"`
+	Unassigned      bool     `json:"unassigned,omitempty"`
+	Due             string   `json:"due,omitempty"` // "overdue" | "today" | "week" | "month"
+	DueBefore       *int64   `json:"due_before,omitempty"`
+	DueAfter        *int64   `json:"due_after,omitempty"`
+	StartBefore     *int64   `json:"start_before,omitempty"`
+	StartAfter      *int64   `json:"start_after,omitempty"`
+	TZ              string   `json:"tz,omitempty"`
+	Blocked         *bool    `json:"blocked,omitempty"`
+	Deferred        *bool    `json:"deferred,omitempty"`
+	Ready           *bool    `json:"ready,omitempty"`
+	Query           string   `json:"query,omitempty"`
+	Sort            string   `json:"sort,omitempty"`  // created_at|updated_at|due_at|start_at|priority|position|number[:asc|desc]
+	Order           string   `json:"order,omitempty"` // asc|desc
+	Limit           int      `json:"limit,omitempty"`
+	Cursor          string   `json:"cursor,omitempty"`
+	Now             *int64   `json:"-"`
 }
 
 // TaskRow represents a task row with derived dependency blocking status.
@@ -72,10 +83,42 @@ type taskCursor struct {
 	IsNull   bool     `json:"is_null,omitempty"`
 }
 
+// BuildFTS5Query sanitizes and tokenizes a user search string into safe FTS5
+// double-quoted prefix tokens so arbitrary punctuation or boolean keywords never
+// trigger FTS5 syntax or column-filter errors.
+func BuildFTS5Query(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	tokens := make([]string, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.ReplaceAll(f, `"`, "")
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" {
+			continue
+		}
+		tokens = append(tokens, `"`+cleaned+`"*`)
+	}
+	return strings.Join(tokens, " ")
+}
+
 // QueryTasks executes a dynamic task search/filter query with keyset pagination against ReadDB.
 func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, error) {
 	if q.Unassigned && q.AssigneeID != "" {
 		return TaskQueryResult{}, fmt.Errorf("%w: unassigned and assignee_id cannot both be set", ErrInvalidQuery)
+	}
+	if q.TopLevelOnly && q.ParentTaskID != "" {
+		return TaskQueryResult{}, fmt.Errorf("%w: top_level_only and parent_task_id cannot both be set", ErrInvalidQuery)
+	}
+
+	tzName := strings.TrimSpace(q.TZ)
+	if tzName == "" {
+		tzName = "UTC"
+	}
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		return TaskQueryResult{}, fmt.Errorf("%w: invalid timezone %q", ErrInvalidQuery, q.TZ)
 	}
 
 	sortCol, sortDir, err := parseSort(q.Sort, q.Order)
@@ -90,15 +133,31 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 		limit = maxTaskQueryLimit
 	}
 
+	nowMs := time.Now().UnixMilli()
+	if q.Now != nil {
+		nowMs = *q.Now
+	}
+
 	var (
 		joins []string
-		where = []string{"t.deleted_at IS NULL"}
+		where []string
 		args  []any
 	)
+
+	if !q.IncludeDeleted {
+		where = append(where, "t.deleted_at IS NULL")
+	}
 
 	if q.ProjectID != "" {
 		where = append(where, "t.project_id = ?")
 		args = append(args, q.ProjectID)
+	}
+
+	if q.TopLevelOnly {
+		where = append(where, "t.parent_task_id IS NULL")
+	} else if q.ParentTaskID != "" {
+		where = append(where, "t.parent_task_id = ?")
+		args = append(args, q.ParentTaskID)
 	}
 
 	if len(q.Statuses) > 0 {
@@ -108,6 +167,8 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 			args = append(args, st)
 		}
 		where = append(where, fmt.Sprintf("t.status IN (%s)", strings.Join(placeholders, ",")))
+	} else if !q.IncludeClosed {
+		where = append(where, "t.status NOT IN ('done', 'cancelled')")
 	}
 
 	if len(q.Priorities) > 0 {
@@ -156,12 +217,8 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 	}
 
 	if q.Due != "" {
-		nowMs := time.Now().UnixMilli()
-		if q.Now != nil {
-			nowMs = *q.Now
-		}
-		now := time.UnixMilli(nowMs).UTC()
-		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		now := time.UnixMilli(nowMs).In(loc)
+		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 
 		switch q.Due {
 		case "overdue":
@@ -191,6 +248,16 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 		args = append(args, *q.DueAfter)
 	}
 
+	if q.StartBefore != nil {
+		where = append(where, "t.start_at IS NOT NULL AND t.start_at < ?")
+		args = append(args, *q.StartBefore)
+	}
+
+	if q.StartAfter != nil {
+		where = append(where, "t.start_at IS NOT NULL AND t.start_at > ?")
+		args = append(args, *q.StartAfter)
+	}
+
 	if q.Blocked != nil {
 		if *q.Blocked {
 			where = append(where, blockedSubquery)
@@ -199,7 +266,31 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 		}
 	}
 
-	if ftsQuery := strings.TrimSpace(q.Query); ftsQuery != "" {
+	if q.Deferred != nil {
+		if *q.Deferred {
+			where = append(where, "t.start_at IS NOT NULL AND t.start_at > ?")
+			args = append(args, nowMs)
+		} else {
+			where = append(where, "(t.start_at IS NULL OR t.start_at <= ?)")
+			args = append(args, nowMs)
+		}
+	} else if !q.IncludeDeferred {
+		where = append(where, "(t.start_at IS NULL OR t.start_at <= ?)")
+		args = append(args, nowMs)
+	}
+
+	if q.Ready != nil {
+		if *q.Ready {
+			where = append(where, "(t.status NOT IN ('done', 'cancelled') AND (t.start_at IS NULL OR t.start_at <= ?) AND NOT "+blockedSubquery+")")
+			args = append(args, nowMs)
+		} else {
+			where = append(where, "NOT (t.status NOT IN ('done', 'cancelled') AND (t.start_at IS NULL OR t.start_at <= ?) AND NOT "+blockedSubquery+")")
+			args = append(args, nowMs)
+		}
+	}
+
+	ftsQuery := BuildFTS5Query(q.Query)
+	if ftsQuery != "" {
 		joins = append(joins, "JOIN tasks_fts ON tasks_fts.rowid = t.rowid")
 		where = append(where, "tasks_fts MATCH ?")
 		args = append(args, ftsQuery)
@@ -223,7 +314,7 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 
 	var sqlBuilder strings.Builder
 	sqlBuilder.WriteString(`SELECT
-		t.id, t.number, t.project_id, t.title, t.description, t.status, t.priority,
+		t.id, t.number, t.project_id, t.parent_task_id, t.title, t.description, t.status, t.priority,
 		t.assignee_id, t.due_at, t.start_at, t.position, t.version,
 		t.created_by, t.updated_by, t.created_at, t.updated_at, t.completed_at, t.deleted_at,
 		` + blockedSubquery + ` AS is_blocked
@@ -231,13 +322,18 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 	for _, j := range joins {
 		sqlBuilder.WriteString("\n" + j)
 	}
-	sqlBuilder.WriteString("\nWHERE " + strings.Join(where, "\n  AND "))
+	if len(where) > 0 {
+		sqlBuilder.WriteString("\nWHERE " + strings.Join(where, "\n  AND "))
+	}
 	sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY t.%s %s, t.id %s", sortCol, sortDir, sortDir))
 	sqlBuilder.WriteString("\nLIMIT ?")
 	args = append(args, limit+1)
 
 	rows, err := s.ReadDB.QueryContext(ctx, sqlBuilder.String(), args...)
 	if err != nil {
+		if ftsQuery != "" && strings.Contains(strings.ToLower(err.Error()), "fts5") {
+			return TaskQueryResult{}, fmt.Errorf("%w: invalid search query: %v", ErrInvalidQuery, err)
+		}
 		return TaskQueryResult{}, fmt.Errorf("store: query tasks: %w", err)
 	}
 	defer rows.Close()
@@ -249,6 +345,7 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 			&row.ID,
 			&row.Number,
 			&row.ProjectID,
+			&row.ParentTaskID,
 			&row.Title,
 			&row.Description,
 			&row.Status,
@@ -323,7 +420,7 @@ func parseSort(sortExpr, orderExpr string) (col string, dir string, err error) {
 	}
 
 	switch col {
-	case "created_at", "updated_at", "due_at", "priority", "position", "number":
+	case "created_at", "updated_at", "due_at", "start_at", "priority", "position", "number":
 	default:
 		return "", "", fmt.Errorf("%w: unsupported sort column %q", ErrInvalidQuery, col)
 	}
@@ -339,9 +436,9 @@ func parseSort(sortExpr, orderExpr string) (col string, dir string, err error) {
 		}
 	} else if s != "" {
 		// Default direction when sort field is specified without explicit direction:
-		// position/number/priority/due_at default ASC; created_at/updated_at default DESC.
+		// position/number/due_at/start_at default ASC; created_at/updated_at/priority default DESC.
 		switch col {
-		case "position", "number", "due_at":
+		case "position", "number", "due_at", "start_at":
 			dir = "ASC"
 		default:
 			dir = "DESC"
@@ -381,6 +478,13 @@ func encodeTaskCursor(sortCol, sortDir string, t sqlcgen.Task) (string, error) {
 			v := *t.DueAt
 			c.IntVal = &v
 		}
+	case "start_at":
+		if t.StartAt == nil {
+			c.IsNull = true
+		} else {
+			v := *t.StartAt
+			c.IntVal = &v
+		}
 	default:
 		return "", fmt.Errorf("store: unsupported cursor sort column %q", sortCol)
 	}
@@ -413,22 +517,22 @@ func buildCursorPredicate(sortCol, sortDir string, c taskCursor) (string, []any,
 		op = "<"
 	}
 
-	if sortCol == "due_at" {
+	if sortCol == "due_at" || sortCol == "start_at" {
 		if c.IsNull {
 			if sortDir == "ASC" {
 				// SQLite ASC puts NULLs first. Remaining rows are non-null OR (null with id > c.ID).
-				return "(t.due_at IS NOT NULL OR (t.due_at IS NULL AND t.id > ?))", []any{c.ID}, nil
+				return fmt.Sprintf("(t.%s IS NOT NULL OR (t.%s IS NULL AND t.id > ?))", sortCol, sortCol), []any{c.ID}, nil
 			}
 			// SQLite DESC puts NULLs last. Remaining rows are null with id < c.ID.
-			return "(t.due_at IS NULL AND t.id < ?)", []any{c.ID}, nil
+			return fmt.Sprintf("(t.%s IS NULL AND t.id < ?)", sortCol), []any{c.ID}, nil
 		}
 		if c.IntVal == nil {
-			return "", nil, fmt.Errorf("%w: cursor missing due_at value", ErrInvalidQuery)
+			return "", nil, fmt.Errorf("%w: cursor missing %s value", ErrInvalidQuery, sortCol)
 		}
 		if sortDir == "ASC" {
-			return "(t.due_at > ? OR (t.due_at = ? AND t.id > ?))", []any{*c.IntVal, *c.IntVal, c.ID}, nil
+			return fmt.Sprintf("(t.%s > ? OR (t.%s = ? AND t.id > ?))", sortCol, sortCol), []any{*c.IntVal, *c.IntVal, c.ID}, nil
 		}
-		return "(t.due_at IS NULL OR t.due_at < ? OR (t.due_at = ? AND t.id < ?))", []any{*c.IntVal, *c.IntVal, c.ID}, nil
+		return fmt.Sprintf("(t.%s IS NULL OR t.%s < ? OR (t.%s = ? AND t.id < ?))", sortCol, sortCol, sortCol), []any{*c.IntVal, *c.IntVal, c.ID}, nil
 	}
 
 	var val any

@@ -76,19 +76,26 @@ func (s *Server) registerAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/projects/query", s.handleQueryProjects)
 	mux.HandleFunc("GET /api/v1/projects/{id}", s.handleGetProject)
 	mux.HandleFunc("PATCH /api/v1/projects/{id}", s.handlePatchProject)
+	mux.HandleFunc("DELETE /api/v1/projects/{id}", s.handleDeleteProject)
 
 	// Labels
 	mux.HandleFunc("POST /api/v1/labels", s.handleCreateLabel)
 	mux.HandleFunc("POST /api/v1/labels/query", s.handleQueryLabels)
+	mux.HandleFunc("PATCH /api/v1/labels/{id}", s.handlePatchLabel)
+	mux.HandleFunc("DELETE /api/v1/labels/{id}", s.handleDeleteLabel)
 
 	// Tasks
 	mux.HandleFunc("POST /api/v1/tasks", s.handleCreateTask)
 	mux.HandleFunc("POST /api/v1/tasks/query", s.handleQueryTasks)
+	mux.HandleFunc("POST /api/v1/tasks/bulk/create", s.handleBulkCreateTasks)
+	mux.HandleFunc("POST /api/v1/tasks/bulk/patch", s.handleBulkPatchTasks)
+	mux.HandleFunc("POST /api/v1/tasks/bulk/complete", s.handleBulkCompleteTasks)
 	mux.HandleFunc("GET /api/v1/tasks/{ref}", s.handleGetTask)
 	mux.HandleFunc("PATCH /api/v1/tasks/{ref}", s.handlePatchTask)
 	mux.HandleFunc("DELETE /api/v1/tasks/{ref}", s.handleDeleteTask)
 
 	// Task Actions
+	mux.HandleFunc("POST /api/v1/tasks/{ref}/restore", s.handleRestoreTask)
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/complete", s.handleCompleteTask)
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/reopen", s.handleReopenTask)
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/assign", s.handleAssignTask)
@@ -106,12 +113,16 @@ func (s *Server) registerAPIRoutes(mux *http.ServeMux) {
 
 	// Comments, Events & Long-Poll Wait
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/comments", s.handleAddComment)
+	mux.HandleFunc("PATCH /api/v1/tasks/{ref}/comments/{event_id}", s.handlePatchComment)
+	mux.HandleFunc("DELETE /api/v1/tasks/{ref}/comments/{event_id}", s.handleDeleteComment)
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/events/query", s.handleQueryTaskEvents)
 	mux.HandleFunc("POST /api/v1/tasks/{ref}/wait", s.handleWaitTaskEvents)
 
 	// External Refs
 	mux.HandleFunc("POST /api/v1/external-refs", s.handleUpsertExternalRef)
+	mux.HandleFunc("POST /api/v1/external-refs/query", s.handleQueryExternalRefs)
 	mux.HandleFunc("POST /api/v1/external-refs/lookup", s.handleLookupExternalRef)
+	mux.HandleFunc("DELETE /api/v1/external-refs", s.handleDeleteExternalRef)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ package sqlcgen
 
 import (
 	"context"
+	"strings"
 )
 
 const getActorByID = `-- name: GetActorByID :one
@@ -101,6 +102,74 @@ func (q *Queries) GetPrincipalByID(ctx context.Context, id string) (Principal, e
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const listActorDetailsByIDs = `-- name: ListActorDetailsByIDs :many
+SELECT
+    a.id,
+    a.principal_id,
+    p.kind AS principal_kind,
+    a.handle,
+    a.display_name,
+    a.profile,
+    p.handle AS principal_handle,
+    a.avatar_url
+FROM actors a
+JOIN principals p ON p.id = a.principal_id
+WHERE a.id IN (/*SLICE:ids*/?)
+`
+
+type ListActorDetailsByIDsRow struct {
+	ID              string  `json:"id"`
+	PrincipalID     string  `json:"principal_id"`
+	PrincipalKind   string  `json:"principal_kind"`
+	Handle          string  `json:"handle"`
+	DisplayName     string  `json:"display_name"`
+	Profile         *string `json:"profile"`
+	PrincipalHandle string  `json:"principal_handle"`
+	AvatarUrl       *string `json:"avatar_url"`
+}
+
+func (q *Queries) ListActorDetailsByIDs(ctx context.Context, ids []string) ([]ListActorDetailsByIDsRow, error) {
+	query := listActorDetailsByIDs
+	var queryParams []interface{}
+	if len(ids) > 0 {
+		for _, v := range ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActorDetailsByIDsRow{}
+	for rows.Next() {
+		var i ListActorDetailsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PrincipalID,
+			&i.PrincipalKind,
+			&i.Handle,
+			&i.DisplayName,
+			&i.Profile,
+			&i.PrincipalHandle,
+			&i.AvatarUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listActorsByPrincipal = `-- name: ListActorsByPrincipal :many

@@ -148,6 +148,25 @@ func (s *Service) UpdateProject(ctx context.Context, _ identity.Caller, idOrKey 
 	return updated, nil
 }
 
+// DeleteProject deletes a project by ID or key.
+func (s *Service) DeleteProject(ctx context.Context, _ identity.Caller, idOrKey string) error {
+	return s.store.WithWriteTxConn(ctx, func(conn *sql.Conn, q *sqlcgen.Queries) error {
+		proj, err := resolveProject(ctx, q, idOrKey)
+		if err != nil {
+			return err
+		}
+		// Clear intra-task reply references before CASCADE deletion of tasks -> events.
+		if _, err := conn.ExecContext(ctx, `UPDATE events SET parent_event_id = NULL WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)`, proj.ID); err != nil {
+			return err
+		}
+		// Clean up polymorphic external_refs for the project and its tasks.
+		if _, err := conn.ExecContext(ctx, `DELETE FROM external_refs WHERE (entity_type = 'project' AND entity_id = ?) OR (entity_type = 'task' AND entity_id IN (SELECT id FROM tasks WHERE project_id = ?))`, proj.ID, proj.ID); err != nil {
+			return err
+		}
+		return q.DeleteProject(ctx, proj.ID)
+	})
+}
+
 func resolveProject(ctx context.Context, q *sqlcgen.Queries, idOrKey string) (sqlcgen.Project, error) {
 	ref := strings.TrimSpace(idOrKey)
 	if ref == "" {

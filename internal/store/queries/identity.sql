@@ -41,3 +41,17 @@ WHERE principal_id = ?
 
 -- name: ListActorsByPrincipal :many
 SELECT * FROM actors WHERE principal_id = ? ORDER BY created_at ASC;
+
+-- name: ListActorDetailsByIDs :many
+SELECT
+    a.id,
+    a.principal_id,
+    p.kind AS principal_kind,
+    a.handle,
+    a.display_name,
+    a.profile,
+    p.handle AS principal_handle,
+    a.avatar_url
+FROM actors a
+JOIN principals p ON p.id = a.principal_id
+WHERE a.id IN (sqlc.slice('ids'));

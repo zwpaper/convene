@@ -79,36 +79,71 @@ func (q *Queries) CheckDependencyCycle(ctx context.Context, arg CheckDependencyC
 	return has_cycle, err
 }
 
+const checkParentTaskCycle = `-- name: CheckParentTaskCycle :one
+WITH RECURSIVE ancestors AS (
+    SELECT t.parent_task_id AS id
+    FROM tasks t
+    WHERE t.id = ?2
+      AND t.parent_task_id IS NOT NULL
+    UNION
+    SELECT t.parent_task_id AS id
+    FROM tasks t
+    JOIN ancestors a ON t.id = a.id
+    WHERE t.parent_task_id IS NOT NULL
+)
+SELECT EXISTS (
+    SELECT 1
+    WHERE CAST(?1 AS TEXT) = CAST(?2 AS TEXT)
+    UNION ALL
+    SELECT 1
+    FROM ancestors
+    WHERE id = ?1
+) AS has_cycle
+`
+
+type CheckParentTaskCycleParams struct {
+	TaskID       string `json:"task_id"`
+	ParentTaskID string `json:"parent_task_id"`
+}
+
+func (q *Queries) CheckParentTaskCycle(ctx context.Context, arg CheckParentTaskCycleParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, checkParentTaskCycle, arg.TaskID, arg.ParentTaskID)
+	var has_cycle bool
+	err := row.Scan(&has_cycle)
+	return has_cycle, err
+}
+
 const createTask = `-- name: CreateTask :one
 INSERT INTO tasks (
-    id, number, project_id, title, description, status, priority,
+    id, number, project_id, parent_task_id, title, description, status, priority,
     assignee_id, due_at, start_at, position, version,
     created_by, updated_by, created_at, updated_at, completed_at
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, 1,
     ?, ?, ?, ?, ?
 )
-RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at
+RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
 `
 
 type CreateTaskParams struct {
-	ID          string  `json:"id"`
-	Number      int64   `json:"number"`
-	ProjectID   string  `json:"project_id"`
-	Title       string  `json:"title"`
-	Description string  `json:"description"`
-	Status      string  `json:"status"`
-	Priority    int64   `json:"priority"`
-	AssigneeID  *string `json:"assignee_id"`
-	DueAt       *int64  `json:"due_at"`
-	StartAt     *int64  `json:"start_at"`
-	Position    float64 `json:"position"`
-	CreatedBy   string  `json:"created_by"`
-	UpdatedBy   string  `json:"updated_by"`
-	CreatedAt   int64   `json:"created_at"`
-	UpdatedAt   int64   `json:"updated_at"`
-	CompletedAt *int64  `json:"completed_at"`
+	ID           string  `json:"id"`
+	Number       int64   `json:"number"`
+	ProjectID    string  `json:"project_id"`
+	ParentTaskID *string `json:"parent_task_id"`
+	Title        string  `json:"title"`
+	Description  string  `json:"description"`
+	Status       string  `json:"status"`
+	Priority     int64   `json:"priority"`
+	AssigneeID   *string `json:"assignee_id"`
+	DueAt        *int64  `json:"due_at"`
+	StartAt      *int64  `json:"start_at"`
+	Position     float64 `json:"position"`
+	CreatedBy    string  `json:"created_by"`
+	UpdatedBy    string  `json:"updated_by"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+	CompletedAt  *int64  `json:"completed_at"`
 }
 
 func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (Task, error) {
@@ -116,6 +151,7 @@ func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (Task, e
 		arg.ID,
 		arg.Number,
 		arg.ProjectID,
+		arg.ParentTaskID,
 		arg.Title,
 		arg.Description,
 		arg.Status,
@@ -150,8 +186,21 @@ func (q *Queries) CreateTask(ctx context.Context, arg CreateTaskParams) (Task, e
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
+}
+
+const deleteLabel = `-- name: DeleteLabel :execrows
+DELETE FROM labels WHERE id = ?
+`
+
+func (q *Queries) DeleteLabel(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteLabel, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const detachTaskLabel = `-- name: DetachTaskLabel :exec
@@ -166,6 +215,22 @@ type DetachTaskLabelParams struct {
 func (q *Queries) DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams) error {
 	_, err := q.db.ExecContext(ctx, detachTaskLabel, arg.TaskID, arg.LabelID)
 	return err
+}
+
+const getLabelByID = `-- name: GetLabelByID :one
+SELECT id, name, color, created_at FROM labels WHERE id = ?
+`
+
+func (q *Queries) GetLabelByID(ctx context.Context, id string) (Label, error) {
+	row := q.db.QueryRowContext(ctx, getLabelByID, id)
+	var i Label
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Color,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
 const getLabelByName = `-- name: GetLabelByName :one
@@ -221,7 +286,7 @@ func (q *Queries) GetMinTaskPosition(ctx context.Context, arg GetMinTaskPosition
 }
 
 const getTaskByID = `-- name: GetTaskByID :one
-SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at FROM tasks WHERE id = ? AND deleted_at IS NULL
+SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id FROM tasks WHERE id = ? AND deleted_at IS NULL
 `
 
 func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
@@ -246,12 +311,13 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
 }
 
 const getTaskByIDIncludeDeleted = `-- name: GetTaskByIDIncludeDeleted :one
-SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at FROM tasks WHERE id = ?
+SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id FROM tasks WHERE id = ?
 `
 
 func (q *Queries) GetTaskByIDIncludeDeleted(ctx context.Context, id string) (Task, error) {
@@ -276,12 +342,13 @@ func (q *Queries) GetTaskByIDIncludeDeleted(ctx context.Context, id string) (Tas
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
 }
 
 const getTaskByNumber = `-- name: GetTaskByNumber :one
-SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at FROM tasks WHERE number = ? AND deleted_at IS NULL
+SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id FROM tasks WHERE number = ? AND deleted_at IS NULL
 `
 
 func (q *Queries) GetTaskByNumber(ctx context.Context, number int64) (Task, error) {
@@ -306,6 +373,38 @@ func (q *Queries) GetTaskByNumber(ctx context.Context, number int64) (Task, erro
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
+	)
+	return i, err
+}
+
+const getTaskByNumberIncludeDeleted = `-- name: GetTaskByNumberIncludeDeleted :one
+SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id FROM tasks WHERE number = ?
+`
+
+func (q *Queries) GetTaskByNumberIncludeDeleted(ctx context.Context, number int64) (Task, error) {
+	row := q.db.QueryRowContext(ctx, getTaskByNumberIncludeDeleted, number)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Number,
+		&i.ProjectID,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.Priority,
+		&i.AssigneeID,
+		&i.DueAt,
+		&i.StartAt,
+		&i.Position,
+		&i.Version,
+		&i.CreatedBy,
+		&i.UpdatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.CompletedAt,
+		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
 }
@@ -360,8 +459,58 @@ func (q *Queries) ListLabels(ctx context.Context) ([]Label, error) {
 	return items, nil
 }
 
+const listSubtasks = `-- name: ListSubtasks :many
+SELECT id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
+FROM tasks
+WHERE parent_task_id = ? AND deleted_at IS NULL
+ORDER BY position ASC, number ASC
+`
+
+func (q *Queries) ListSubtasks(ctx context.Context, parentTaskID *string) ([]Task, error) {
+	rows, err := q.db.QueryContext(ctx, listSubtasks, parentTaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Task{}
+	for rows.Next() {
+		var i Task
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.ProjectID,
+			&i.Title,
+			&i.Description,
+			&i.Status,
+			&i.Priority,
+			&i.AssigneeID,
+			&i.DueAt,
+			&i.StartAt,
+			&i.Position,
+			&i.Version,
+			&i.CreatedBy,
+			&i.UpdatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.CompletedAt,
+			&i.DeletedAt,
+			&i.ParentTaskID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTaskDependencies = `-- name: ListTaskDependencies :many
-SELECT t.id, t.number, t.project_id, t.title, t.description, t.status, t.priority, t.assignee_id, t.due_at, t.start_at, t.position, t.version, t.created_by, t.updated_by, t.created_at, t.updated_at, t.completed_at, t.deleted_at
+SELECT t.id, t.number, t.project_id, t.title, t.description, t.status, t.priority, t.assignee_id, t.due_at, t.start_at, t.position, t.version, t.created_by, t.updated_by, t.created_at, t.updated_at, t.completed_at, t.deleted_at, t.parent_task_id
 FROM tasks t
 JOIN task_dependencies td ON td.depends_on_task_id = t.id
 WHERE td.task_id = ? AND t.deleted_at IS NULL
@@ -396,6 +545,7 @@ func (q *Queries) ListTaskDependencies(ctx context.Context, taskID string) ([]Ta
 			&i.UpdatedAt,
 			&i.CompletedAt,
 			&i.DeletedAt,
+			&i.ParentTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -411,7 +561,7 @@ func (q *Queries) ListTaskDependencies(ctx context.Context, taskID string) ([]Ta
 }
 
 const listTaskDependents = `-- name: ListTaskDependents :many
-SELECT t.id, t.number, t.project_id, t.title, t.description, t.status, t.priority, t.assignee_id, t.due_at, t.start_at, t.position, t.version, t.created_by, t.updated_by, t.created_at, t.updated_at, t.completed_at, t.deleted_at
+SELECT t.id, t.number, t.project_id, t.title, t.description, t.status, t.priority, t.assignee_id, t.due_at, t.start_at, t.position, t.version, t.created_by, t.updated_by, t.created_at, t.updated_at, t.completed_at, t.deleted_at, t.parent_task_id
 FROM tasks t
 JOIN task_dependencies td ON td.task_id = t.id
 WHERE td.depends_on_task_id = ? AND t.deleted_at IS NULL
@@ -446,6 +596,7 @@ func (q *Queries) ListTaskDependents(ctx context.Context, dependsOnTaskID string
 			&i.UpdatedAt,
 			&i.CompletedAt,
 			&i.DeletedAt,
+			&i.ParentTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -568,6 +719,56 @@ func (q *Queries) RemoveTaskDependency(ctx context.Context, arg RemoveTaskDepend
 	return result.RowsAffected()
 }
 
+const restoreTask = `-- name: RestoreTask :one
+UPDATE tasks
+SET
+    deleted_at = NULL,
+    version = version + 1,
+    updated_by = ?,
+    updated_at = ?
+WHERE id = ? AND version = ? AND deleted_at IS NOT NULL
+RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
+`
+
+type RestoreTaskParams struct {
+	UpdatedBy string `json:"updated_by"`
+	UpdatedAt int64  `json:"updated_at"`
+	ID        string `json:"id"`
+	Version   int64  `json:"version"`
+}
+
+func (q *Queries) RestoreTask(ctx context.Context, arg RestoreTaskParams) (Task, error) {
+	row := q.db.QueryRowContext(ctx, restoreTask,
+		arg.UpdatedBy,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.Version,
+	)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Number,
+		&i.ProjectID,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.Priority,
+		&i.AssigneeID,
+		&i.DueAt,
+		&i.StartAt,
+		&i.Position,
+		&i.Version,
+		&i.CreatedBy,
+		&i.UpdatedBy,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.CompletedAt,
+		&i.DeletedAt,
+		&i.ParentTaskID,
+	)
+	return i, err
+}
+
 const softDeleteTask = `-- name: SoftDeleteTask :one
 UPDATE tasks
 SET
@@ -576,7 +777,7 @@ SET
     updated_at = ?,
     version = version + 1
 WHERE id = ? AND version = ? AND deleted_at IS NULL
-RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at
+RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
 `
 
 type SoftDeleteTaskParams struct {
@@ -615,6 +816,32 @@ func (q *Queries) SoftDeleteTask(ctx context.Context, arg SoftDeleteTaskParams) 
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
+	)
+	return i, err
+}
+
+const updateLabel = `-- name: UpdateLabel :one
+UPDATE labels
+SET name = ?, color = ?
+WHERE id = ?
+RETURNING id, name, color, created_at
+`
+
+type UpdateLabelParams struct {
+	Name  string  `json:"name"`
+	Color *string `json:"color"`
+	ID    string  `json:"id"`
+}
+
+func (q *Queries) UpdateLabel(ctx context.Context, arg UpdateLabelParams) (Label, error) {
+	row := q.db.QueryRowContext(ctx, updateLabel, arg.Name, arg.Color, arg.ID)
+	var i Label
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Color,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -622,6 +849,7 @@ func (q *Queries) SoftDeleteTask(ctx context.Context, arg SoftDeleteTaskParams) 
 const updateTaskOCC = `-- name: UpdateTaskOCC :one
 UPDATE tasks
 SET
+    parent_task_id = ?,
     title = ?,
     description = ?,
     status = ?,
@@ -635,27 +863,29 @@ SET
     updated_at = ?,
     completed_at = ?
 WHERE id = ? AND version = ? AND deleted_at IS NULL
-RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at
+RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
 `
 
 type UpdateTaskOCCParams struct {
-	Title       string  `json:"title"`
-	Description string  `json:"description"`
-	Status      string  `json:"status"`
-	Priority    int64   `json:"priority"`
-	AssigneeID  *string `json:"assignee_id"`
-	DueAt       *int64  `json:"due_at"`
-	StartAt     *int64  `json:"start_at"`
-	Position    float64 `json:"position"`
-	UpdatedBy   string  `json:"updated_by"`
-	UpdatedAt   int64   `json:"updated_at"`
-	CompletedAt *int64  `json:"completed_at"`
-	ID          string  `json:"id"`
-	Version     int64   `json:"version"`
+	ParentTaskID *string `json:"parent_task_id"`
+	Title        string  `json:"title"`
+	Description  string  `json:"description"`
+	Status       string  `json:"status"`
+	Priority     int64   `json:"priority"`
+	AssigneeID   *string `json:"assignee_id"`
+	DueAt        *int64  `json:"due_at"`
+	StartAt      *int64  `json:"start_at"`
+	Position     float64 `json:"position"`
+	UpdatedBy    string  `json:"updated_by"`
+	UpdatedAt    int64   `json:"updated_at"`
+	CompletedAt  *int64  `json:"completed_at"`
+	ID           string  `json:"id"`
+	Version      int64   `json:"version"`
 }
 
 func (q *Queries) UpdateTaskOCC(ctx context.Context, arg UpdateTaskOCCParams) (Task, error) {
 	row := q.db.QueryRowContext(ctx, updateTaskOCC,
+		arg.ParentTaskID,
 		arg.Title,
 		arg.Description,
 		arg.Status,
@@ -690,6 +920,7 @@ func (q *Queries) UpdateTaskOCC(ctx context.Context, arg UpdateTaskOCCParams) (T
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
 }
@@ -703,7 +934,7 @@ SET
     updated_by = ?,
     updated_at = ?
 WHERE id = ? AND version = ? AND deleted_at IS NULL
-RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at
+RETURNING id, number, project_id, title, description, status, priority, assignee_id, due_at, start_at, position, version, created_by, updated_by, created_at, updated_at, completed_at, deleted_at, parent_task_id
 `
 
 type UpdateTaskPositionParams struct {
@@ -744,6 +975,7 @@ func (q *Queries) UpdateTaskPosition(ctx context.Context, arg UpdateTaskPosition
 		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.DeletedAt,
+		&i.ParentTaskID,
 	)
 	return i, err
 }

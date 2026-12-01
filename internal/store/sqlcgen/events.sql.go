@@ -11,22 +11,23 @@ import (
 
 const appendEvent = `-- name: AppendEvent :one
 INSERT INTO events (
-    type, entity_type, entity_id, task_id, actor_id, category, payload, created_at
+    type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
-RETURNING id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at
+RETURNING id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at
 `
 
 type AppendEventParams struct {
-	Type       string  `json:"type"`
-	EntityType string  `json:"entity_type"`
-	EntityID   string  `json:"entity_id"`
-	TaskID     *string `json:"task_id"`
-	ActorID    string  `json:"actor_id"`
-	Category   string  `json:"category"`
-	Payload    string  `json:"payload"`
-	CreatedAt  int64   `json:"created_at"`
+	Type          string  `json:"type"`
+	EntityType    string  `json:"entity_type"`
+	EntityID      string  `json:"entity_id"`
+	TaskID        *string `json:"task_id"`
+	ActorID       string  `json:"actor_id"`
+	Category      string  `json:"category"`
+	Payload       string  `json:"payload"`
+	CreatedAt     int64   `json:"created_at"`
+	ParentEventID *int64  `json:"parent_event_id"`
 }
 
 func (q *Queries) AppendEvent(ctx context.Context, arg AppendEventParams) (Event, error) {
@@ -39,6 +40,7 @@ func (q *Queries) AppendEvent(ctx context.Context, arg AppendEventParams) (Event
 		arg.Category,
 		arg.Payload,
 		arg.CreatedAt,
+		arg.ParentEventID,
 	)
 	var i Event
 	err := row.Scan(
@@ -51,12 +53,52 @@ func (q *Queries) AppendEvent(ctx context.Context, arg AppendEventParams) (Event
 		&i.Category,
 		&i.Payload,
 		&i.CreatedAt,
+		&i.ParentEventID,
+		&i.EditedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
+const getEventByID = `-- name: GetEventByID :one
+SELECT id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at FROM events WHERE id = ?
+`
+
+func (q *Queries) GetEventByID(ctx context.Context, id int64) (Event, error) {
+	row := q.db.QueryRowContext(ctx, getEventByID, id)
+	var i Event
+	err := row.Scan(
+		&i.ID,
+		&i.Type,
+		&i.EntityType,
+		&i.EntityID,
+		&i.TaskID,
+		&i.ActorID,
+		&i.Category,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.ParentEventID,
+		&i.EditedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const getLatestTaskEventID = `-- name: GetLatestTaskEventID :one
+SELECT CAST(COALESCE(MAX(id), 0) AS INTEGER) AS latest_id
+FROM events
+WHERE task_id = ?
+`
+
+func (q *Queries) GetLatestTaskEventID(ctx context.Context, taskID *string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, getLatestTaskEventID, taskID)
+	var latest_id int64
+	err := row.Scan(&latest_id)
+	return latest_id, err
+}
+
 const listEntityEvents = `-- name: ListEntityEvents :many
-SELECT id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at
+SELECT id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at
 FROM events
 WHERE entity_type = ?1
   AND entity_id = ?2
@@ -99,6 +141,9 @@ func (q *Queries) ListEntityEvents(ctx context.Context, arg ListEntityEventsPara
 			&i.Category,
 			&i.Payload,
 			&i.CreatedAt,
+			&i.ParentEventID,
+			&i.EditedAt,
+			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -114,7 +159,7 @@ func (q *Queries) ListEntityEvents(ctx context.Context, arg ListEntityEventsPara
 }
 
 const listTaskEvents = `-- name: ListTaskEvents :many
-SELECT id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at
+SELECT id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at
 FROM events
 WHERE task_id = CAST(?1 AS TEXT)
   AND id > ?2
@@ -154,6 +199,9 @@ func (q *Queries) ListTaskEvents(ctx context.Context, arg ListTaskEventsParams) 
 			&i.Category,
 			&i.Payload,
 			&i.CreatedAt,
+			&i.ParentEventID,
+			&i.EditedAt,
+			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -166,4 +214,82 @@ func (q *Queries) ListTaskEvents(ctx context.Context, arg ListTaskEventsParams) 
 		return nil, err
 	}
 	return items, nil
+}
+
+const softDeleteCommentEvent = `-- name: SoftDeleteCommentEvent :one
+UPDATE events
+SET payload = ?, deleted_at = ?
+WHERE id = ? AND task_id = ? AND category = 'comment' AND deleted_at IS NULL
+RETURNING id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at
+`
+
+type SoftDeleteCommentEventParams struct {
+	Payload   string  `json:"payload"`
+	DeletedAt *int64  `json:"deleted_at"`
+	ID        int64   `json:"id"`
+	TaskID    *string `json:"task_id"`
+}
+
+func (q *Queries) SoftDeleteCommentEvent(ctx context.Context, arg SoftDeleteCommentEventParams) (Event, error) {
+	row := q.db.QueryRowContext(ctx, softDeleteCommentEvent,
+		arg.Payload,
+		arg.DeletedAt,
+		arg.ID,
+		arg.TaskID,
+	)
+	var i Event
+	err := row.Scan(
+		&i.ID,
+		&i.Type,
+		&i.EntityType,
+		&i.EntityID,
+		&i.TaskID,
+		&i.ActorID,
+		&i.Category,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.ParentEventID,
+		&i.EditedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const updateCommentEvent = `-- name: UpdateCommentEvent :one
+UPDATE events
+SET payload = ?, edited_at = ?
+WHERE id = ? AND task_id = ? AND category = 'comment' AND deleted_at IS NULL
+RETURNING id, type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id, edited_at, deleted_at
+`
+
+type UpdateCommentEventParams struct {
+	Payload  string  `json:"payload"`
+	EditedAt *int64  `json:"edited_at"`
+	ID       int64   `json:"id"`
+	TaskID   *string `json:"task_id"`
+}
+
+func (q *Queries) UpdateCommentEvent(ctx context.Context, arg UpdateCommentEventParams) (Event, error) {
+	row := q.db.QueryRowContext(ctx, updateCommentEvent,
+		arg.Payload,
+		arg.EditedAt,
+		arg.ID,
+		arg.TaskID,
+	)
+	var i Event
+	err := row.Scan(
+		&i.ID,
+		&i.Type,
+		&i.EntityType,
+		&i.EntityID,
+		&i.TaskID,
+		&i.ActorID,
+		&i.Category,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.ParentEventID,
+		&i.EditedAt,
+		&i.DeletedAt,
+	)
+	return i, err
 }

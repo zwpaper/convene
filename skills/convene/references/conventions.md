@@ -44,7 +44,7 @@ An unknown ref → `404 not_found`.
 - `GET /api/v1/tasks/{ref}` honors `If-None-Match`; a match (`"v<version>"` or `*`) returns
   `304 Not Modified` with no body.
 - **Mutating task endpoints require `If-Match`:** `PATCH /tasks/{ref}`, `DELETE /tasks/{ref}`, and
-  the `/complete`, `/reopen`, `/assign`, `/unassign`, `/move` actions.
+  the `/restore`, `/complete`, `/reopen`, `/assign`, `/unassign`, `/move` actions.
   - Missing header → `428 precondition_required` (`code: "precondition_required"`).
   - Malformed value (not `"v<positive-int>"`; a `W/` prefix and bare/unquoted tags are accepted) →
     `400 validation_error`.
@@ -58,6 +58,7 @@ An unknown ref → `404 not_found`.
 `Idempotency-Key` is supported on these routes:
 
 - `POST /api/v1/tasks`
+- `POST /api/v1/tasks/bulk/create`
 - `POST /api/v1/tasks/{ref}/comments`
 - `POST /api/v1/tasks/{ref}/labels`
 - `POST /api/v1/tasks/{ref}/dependencies`
@@ -99,10 +100,12 @@ appear where noted.
 | `401` | `unauthorized` | Missing/invalid identity. |
 | `401` | `identity_mode_disabled` / `untrusted_remote` / `host_mismatch` | Request not accepted by the identity middleware. |
 | `404` | `not_found` | Unknown task, project, label, or external ref. |
-| `409` | `conflict` | Duplicate project key or duplicate external ref. |
+| `409` | `conflict` | Duplicate project key, duplicate external ref, label rename collision, restoring a non-deleted task, or editing/deleting a non-comment. |
 | `412` | `version_conflict` | Stale `If-Match`; includes `hint` and `current`. |
 | `422` | `dependency_cycle` | Dependency edge would create a cycle. |
+| `422` | `hierarchy_cycle` | A `parent_task_id` change would make a task its own ancestor. |
 | `422` | `idempotency_key_mismatch` | `Idempotency-Key` reused with a different request. |
 | `428` | `precondition_required` | Missing `If-Match` on a mutating endpoint. |
 | `500` | `internal_error` | Unexpected server failure. |
 | `500` | `identity_resolution_failed` | Identity middleware could not persist/resolve the caller. |
+| `503` | `shutting_down` | `convened` is shutting down; a `/wait` call was cancelled (`Retry-After: 2`). |

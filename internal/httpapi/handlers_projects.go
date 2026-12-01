@@ -72,6 +72,18 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, proj)
 }
 
+func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	caller, ok := requireCaller(w, r)
+	if !ok {
+		return
+	}
+	if err := s.svc.DeleteProject(r.Context(), caller, r.PathValue("id")); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleCreateLabel(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireCaller(w, r); !ok {
 		return
@@ -108,4 +120,31 @@ func (s *Server) handleQueryLabels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"labels": labels,
 	})
+}
+
+func (s *Server) handlePatchLabel(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireCaller(w, r); !ok {
+		return
+	}
+	var req service.UpdateLabelInput
+	if !decodeJSON(w, r, &req, false) {
+		return
+	}
+	lbl, err := s.svc.UpdateLabel(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, lbl)
+}
+
+func (s *Server) handleDeleteLabel(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireCaller(w, r); !ok {
+		return
+	}
+	if err := s.svc.DeleteLabel(r.Context(), r.PathValue("id")); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

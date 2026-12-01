@@ -148,3 +148,108 @@ func TestClientDebugRequestAutoIfMatchAndWaitExitCode(t *testing.T) {
 		t.Fatalf("Wait error exit code = %d, want 1", code)
 	}
 }
+
+func TestClientV12Endpoints(t *testing.T) {
+	ts := newTestServer(t)
+	ctx := context.Background()
+
+	c := client.New(client.Config{
+		BaseURL:        ts.URL,
+		Profile:        "worker",
+		TailscaleLogin: "alice@example.com",
+		TailscaleName:  "Alice",
+	})
+
+	proj, _, err := c.CreateProject(ctx, client.CreateProjectInput{Key: "V12", Name: "V12"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Labels update + delete
+	lbl, _, err := c.CreateLabel(ctx, "ops", nil)
+	if err != nil {
+		t.Fatalf("CreateLabel: %v", err)
+	}
+	lblUpdated, _, err := c.UpdateLabel(ctx, lbl.ID, map[string]any{"name": "infra", "color": "#123456"})
+	if err != nil || lblUpdated.Name != "infra" {
+		t.Fatalf("UpdateLabel = (%+v, %v)", lblUpdated, err)
+	}
+
+	// Bulk create + bulk patch + bulk complete
+	bulkCreated, _, err := c.BulkCreateTasks(ctx, []client.CreateTaskInput{
+		{ProjectID: proj.ID, Title: "Parent"},
+		{ProjectID: proj.ID, Title: "Child"},
+	}, "client-bulk-1")
+	if err != nil || len(bulkCreated.Results) != 2 || !bulkCreated.Results[0].OK || !bulkCreated.Results[1].OK {
+		t.Fatalf("BulkCreateTasks = (%+v, %v)", bulkCreated, err)
+	}
+	t1 := bulkCreated.Results[0].Task
+	t2 := bulkCreated.Results[1].Task
+	if t1.CreatedByActor == nil || t1.CreatedByActor.Via == nil || *t1.CreatedByActor.Via != "alice" || t1.LastEventID <= 0 {
+		t.Fatalf("expected ActorSummary with via=alice and LastEventID > 0, got %+v", t1)
+	}
+
+	patched, _, err := c.BulkPatchTasks(ctx, []map[string]any{
+		{"ref": t2.ReadableID, "if_match": "v1", "parent_task_id": t1.ReadableID},
+	})
+	if err != nil || !patched.Results[0].OK || patched.Results[0].Task.ParentTaskID == nil {
+		t.Fatalf("BulkPatchTasks = (%+v, %v)", patched, err)
+	}
+
+	// Comment + reply + edit + delete
+	c1, _, err := c.AddComment(ctx, t1.ReadableID, "Root", "")
+	if err != nil || c1.Actor == nil || c1.Actor.Via == nil {
+		t.Fatalf("AddComment = (%+v, %v)", c1, err)
+	}
+	c2, _, err := c.AddCommentReply(ctx, t1.ReadableID, "Reply", &c1.ID, "")
+	if err != nil || c2.ParentEventID == nil || *c2.ParentEventID != c1.ID {
+		t.Fatalf("AddCommentReply = (%+v, %v)", c2, err)
+	}
+	c1Edited, _, err := c.UpdateComment(ctx, t1.ReadableID, c1.ID, "Root edited")
+	if err != nil || c1Edited.EditedAt == nil {
+		t.Fatalf("UpdateComment = (%+v, %v)", c1Edited, err)
+	}
+	if _, err := c.DeleteComment(ctx, t1.ReadableID, c1.ID); err != nil {
+		t.Fatalf("DeleteComment: %v", err)
+	}
+
+	// Soft-delete + restore
+	if _, _, err := c.DeleteTask(ctx, t2.ReadableID, "v2"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	restored, _, err := c.RestoreTask(ctx, t2.ReadableID, "")
+	if err != nil || restored.DeletedAt != nil || restored.Version != 4 {
+		t.Fatalf("RestoreTask = (%+v, %v)", restored, err)
+	}
+
+	// Bulk complete
+	comp, _, err := c.BulkCompleteTasks(ctx, []client.BulkCompleteItem{
+		{Ref: t1.ReadableID},
+		{Ref: t2.ReadableID},
+	})
+	if err != nil || !comp.Results[0].OK || !comp.Results[1].OK {
+		t.Fatalf("BulkCompleteTasks = (%+v, %v)", comp, err)
+	}
+
+	// External refs list + delete
+	if _, _, err := c.UpsertExternalRef(ctx, client.UpsertExternalRefInput{
+		EntityType: "task", EntityID: t1.ReadableID, Provider: "gh", ExternalID: "1",
+	}); err != nil {
+		t.Fatalf("UpsertExternalRef: %v", err)
+	}
+	refs, _, err := c.ListExternalRefs(ctx, "task", t1.ReadableID)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("ListExternalRefs = (%+v, %v)", refs, err)
+	}
+	if _, err := c.DeleteExternalRef(ctx, "task", t1.ReadableID, "gh", "1"); err != nil {
+		t.Fatalf("DeleteExternalRef: %v", err)
+	}
+
+	// Delete label & project
+	if _, err := c.DeleteLabel(ctx, lblUpdated.ID); err != nil {
+		t.Fatalf("DeleteLabel: %v", err)
+	}
+	if _, err := c.DeleteProject(ctx, proj.Key); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+}

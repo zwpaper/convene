@@ -42,3 +42,40 @@ func (s *Server) handleLookupExternalRef(w http.ResponseWriter, r *http.Request)
 	}
 	writeJSON(w, http.StatusOK, ref)
 }
+
+func (s *Server) handleQueryExternalRefs(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireCaller(w, r); !ok {
+		return
+	}
+	var req struct {
+		EntityType string `json:"entity_type"`
+		EntityID   string `json:"entity_id"`
+	}
+	if !decodeJSON(w, r, &req, false) {
+		return
+	}
+	refs, err := s.svc.ListExternalRefs(r.Context(), req.EntityType, req.EntityID)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"external_refs": refs,
+	})
+}
+
+func (s *Server) handleDeleteExternalRef(w http.ResponseWriter, r *http.Request) {
+	caller, ok := requireCaller(w, r)
+	if !ok {
+		return
+	}
+	var req service.DeleteExternalRefInput
+	if !decodeJSON(w, r, &req, false) {
+		return
+	}
+	if err := s.svc.DeleteExternalRef(r.Context(), caller, req); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

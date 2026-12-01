@@ -43,6 +43,18 @@ func writeProblem(w http.ResponseWriter, r *http.Request, p Problem) {
 }
 
 func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, service.ErrShuttingDown) {
+		w.Header().Set("Retry-After", "2")
+		writeProblem(w, r, Problem{
+			Title:  "Service Unavailable",
+			Status: http.StatusServiceUnavailable,
+			Detail: "server is shutting down",
+			Code:   "shutting_down",
+			Hint:   "Server is shutting down; retry POST /api/v1/tasks/{ref}/wait from your last seen after event ID with backoff.",
+		})
+		return
+	}
+
 	if errors.Is(err, context.Canceled) {
 		return
 	}
@@ -78,6 +90,17 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 			Detail: err.Error(),
 			Code:   "dependency_cycle",
 			Hint:   "Remove the circular dependency edge before retrying",
+		})
+		return
+	}
+
+	if errors.Is(err, service.ErrHierarchyCycle) {
+		writeProblem(w, r, Problem{
+			Title:  "Hierarchy Cycle Detected",
+			Status: http.StatusUnprocessableEntity,
+			Detail: err.Error(),
+			Code:   "hierarchy_cycle",
+			Hint:   "Choose a parent task that is not the task itself or one of its descendants",
 		})
 		return
 	}

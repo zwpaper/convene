@@ -1,9 +1,29 @@
 -- name: AppendEvent :one
 INSERT INTO events (
-    type, entity_type, entity_id, task_id, actor_id, category, payload, created_at
+    type, entity_type, entity_id, task_id, actor_id, category, payload, created_at, parent_event_id
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
+RETURNING *;
+
+-- name: GetEventByID :one
+SELECT * FROM events WHERE id = ?;
+
+-- name: GetLatestTaskEventID :one
+SELECT CAST(COALESCE(MAX(id), 0) AS INTEGER) AS latest_id
+FROM events
+WHERE task_id = ?;
+
+-- name: UpdateCommentEvent :one
+UPDATE events
+SET payload = ?, edited_at = ?
+WHERE id = ? AND task_id = ? AND category = 'comment' AND deleted_at IS NULL
+RETURNING *;
+
+-- name: SoftDeleteCommentEvent :one
+UPDATE events
+SET payload = ?, deleted_at = ?
+WHERE id = ? AND task_id = ? AND category = 'comment' AND deleted_at IS NULL
 RETURNING *;
 
 -- name: ListTaskEvents :many

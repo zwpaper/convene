@@ -6,6 +6,12 @@ primitives autonomous callers actually need: **mandatory optimistic concurrency*
 mutation, **idempotent** task creation, **dual task references** (`TASK-<n>` or UUID), a
 JSON-body **query** endpoint, and a **long-poll change feed** (`/wait`) for reacting to updates.
 
+v1.2 fills out the task lifecycle: inline **actor enrichment** on tasks and events (`via` links an
+agent actor to the principal it acts for), **subtasks** via `parent_task_id`, **threaded and
+editable comments** (reply/edit/soft-delete), **bulk** create/patch/complete endpoints, and
+richer queries (**`start_at`** deferral, IANA **`tz`** for `due: today|week|month|overdue`
+windows, plus `ready`/`parent_task_id`/`top_level_only`).
+
 ## Positioning
 
 - **Agent-first API.** JSON bodies everywhere, no hidden form state, stable error codes.
@@ -144,10 +150,11 @@ with `curl` (see [`skills/convene/SKILL.md`](skills/convene/SKILL.md)).
 | `--request` | Pretty-print the outgoing HTTP request (headers + JSON body) to stderr. |
 | `--output` | Output format: `text` (default) or `json` (pretty-printed JSON response). |
 
-Commands: `health`, `me`, `actors`, `project` (`create|list|get|update`), `label` (`create|list`),
-`task` (`create|query|get|patch|complete|reopen|assign|unassign|move|delete|comment|events|wait|label-add|label-rm|dep-add|dep-rm`),
-and `ref` (`upsert|lookup`). For task mutations, `--if-match` is optional: when omitted the CLI
-fetches the current `ETag` first.
+Commands: `health`, `me`, `actors`, `project` (`create|list|get|update|delete`), `label`
+(`create|list|update|delete`),
+`task` (`create|query|get|patch|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm`),
+and `ref` (`upsert|lookup|list|delete`). For task mutations, `--if-match` is optional: when omitted
+the CLI fetches the current `ETag` first.
 
 The complete endpoint reference, OCC rules, and error codes are split by domain under
 [`skills/convene/references/`](skills/convene/references/INDEX.md), starting at

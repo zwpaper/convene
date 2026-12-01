@@ -135,6 +135,17 @@ type Actor struct {
 	UpdatedAt   int64   `json:"updated_at"`
 }
 
+type ActorSummary struct {
+	ID          string  `json:"id"`
+	PrincipalID string  `json:"principal_id"`
+	Kind        string  `json:"kind"`
+	Handle      string  `json:"handle"`
+	DisplayName string  `json:"display_name"`
+	Profile     *string `json:"profile"`
+	Via         *string `json:"via"`
+	AvatarURL   *string `json:"avatar_url"`
+}
+
 type HealthResponse struct {
 	Status string `json:"status"`
 }
@@ -174,29 +185,36 @@ type ExternalRef struct {
 }
 
 type Task struct {
-	ID           string        `json:"id"`
-	Number       int64         `json:"number"`
-	ReadableID   string        `json:"readable_id"`
-	ProjectID    string        `json:"project_id"`
-	Title        string        `json:"title"`
-	Description  string        `json:"description"`
-	Status       string        `json:"status"`
-	Priority     int64         `json:"priority"`
-	AssigneeID   *string       `json:"assignee_id"`
-	DueAt        *int64        `json:"due_at"`
-	StartAt      *int64        `json:"start_at"`
-	Position     float64       `json:"position"`
-	Version      int64         `json:"version"`
-	CreatedBy    string        `json:"created_by"`
-	UpdatedBy    string        `json:"updated_by"`
-	CreatedAt    int64         `json:"created_at"`
-	UpdatedAt    int64         `json:"updated_at"`
-	CompletedAt  *int64        `json:"completed_at"`
-	DeletedAt    *int64        `json:"deleted_at,omitempty"`
-	IsBlocked    bool          `json:"is_blocked"`
-	Labels       []Label       `json:"labels,omitempty"`
-	Dependencies []Task        `json:"dependencies,omitempty"`
-	ExternalRefs []ExternalRef `json:"external_refs,omitempty"`
+	ID             string        `json:"id"`
+	Number         int64         `json:"number"`
+	ReadableID     string        `json:"readable_id"`
+	ProjectID      string        `json:"project_id"`
+	ParentTaskID   *string       `json:"parent_task_id"`
+	Title          string        `json:"title"`
+	Description    string        `json:"description"`
+	Status         string        `json:"status"`
+	Priority       int64         `json:"priority"`
+	AssigneeID     *string       `json:"assignee_id"`
+	DueAt          *int64        `json:"due_at"`
+	StartAt        *int64        `json:"start_at"`
+	Position       float64       `json:"position"`
+	Version        int64         `json:"version"`
+	CreatedBy      string        `json:"created_by"`
+	UpdatedBy      string        `json:"updated_by"`
+	CreatedAt      int64         `json:"created_at"`
+	UpdatedAt      int64         `json:"updated_at"`
+	CompletedAt    *int64        `json:"completed_at"`
+	DeletedAt      *int64        `json:"deleted_at,omitempty"`
+	IsBlocked      bool          `json:"is_blocked"`
+	LastEventID    int64         `json:"last_event_id"`
+	CreatedByActor *ActorSummary `json:"created_by_actor,omitempty"`
+	UpdatedByActor *ActorSummary `json:"updated_by_actor,omitempty"`
+	AssigneeActor  *ActorSummary `json:"assignee_actor"`
+	Labels         []Label       `json:"labels,omitempty"`
+	Dependencies   []Task        `json:"dependencies,omitempty"`
+	Dependents     []Task        `json:"dependents,omitempty"`
+	ExternalRefs   []ExternalRef `json:"external_refs,omitempty"`
+	Subtasks       []Task        `json:"subtasks,omitempty"`
 }
 
 type TaskQueryResult struct {
@@ -211,20 +229,51 @@ type DependenciesView struct {
 }
 
 type Event struct {
-	ID         int64   `json:"id"`
-	Type       string  `json:"type"`
-	EntityType string  `json:"entity_type"`
-	EntityID   string  `json:"entity_id"`
-	TaskID     *string `json:"task_id"`
-	ActorID    string  `json:"actor_id"`
-	Category   string  `json:"category"`
-	Payload    string  `json:"payload"`
-	CreatedAt  int64   `json:"created_at"`
+	ID            int64         `json:"id"`
+	Type          string        `json:"type"`
+	EntityType    string        `json:"entity_type"`
+	EntityID      string        `json:"entity_id"`
+	TaskID        *string       `json:"task_id"`
+	ActorID       string        `json:"actor_id"`
+	Actor         *ActorSummary `json:"actor,omitempty"`
+	Category      string        `json:"category"`
+	Payload       string        `json:"payload"`
+	CreatedAt     int64         `json:"created_at"`
+	ParentEventID *int64        `json:"parent_event_id"`
+	EditedAt      *int64        `json:"edited_at"`
+	DeletedAt     *int64        `json:"deleted_at"`
 }
 
 type WaitResult struct {
 	Reason string  `json:"reason"`
 	Events []Event `json:"events"`
+}
+
+type BulkItemError struct {
+	Status  int            `json:"status"`
+	Code    string         `json:"code"`
+	Title   string         `json:"title"`
+	Detail  string         `json:"detail"`
+	Hint    string         `json:"hint,omitempty"`
+	Details map[string]any `json:"details,omitempty"`
+	Current *Task          `json:"current,omitempty"`
+}
+
+type BulkItemResult struct {
+	Index  int            `json:"index"`
+	OK     bool           `json:"ok"`
+	Status int            `json:"status"`
+	Task   *Task          `json:"task,omitempty"`
+	Error  *BulkItemError `json:"error,omitempty"`
+}
+
+type BulkTaskResponse struct {
+	Results []BulkItemResult `json:"results"`
+}
+
+type BulkCompleteItem struct {
+	Ref     string `json:"ref"`
+	IfMatch string `json:"if_match"`
 }
 
 type CreateProjectInput struct {
@@ -240,36 +289,48 @@ type UpdateProjectInput struct {
 }
 
 type CreateTaskInput struct {
-	ProjectID   string   `json:"project_id"`
-	Title       string   `json:"title"`
-	Description string   `json:"description,omitempty"`
-	Status      string   `json:"status,omitempty"`
-	Priority    *int64   `json:"priority,omitempty"`
-	AssigneeID  *string  `json:"assignee_id,omitempty"`
-	DueAt       *int64   `json:"due_at,omitempty"`
-	StartAt     *int64   `json:"start_at,omitempty"`
-	Position    *float64 `json:"position,omitempty"`
-	Labels      []string `json:"labels,omitempty"`
+	ProjectID    string   `json:"project_id"`
+	ParentTaskID *string  `json:"parent_task_id,omitempty"`
+	Title        string   `json:"title"`
+	Description  string   `json:"description,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Priority     *int64   `json:"priority,omitempty"`
+	AssigneeID   *string  `json:"assignee_id,omitempty"`
+	DueAt        *int64   `json:"due_at,omitempty"`
+	StartAt      *int64   `json:"start_at,omitempty"`
+	Position     *float64 `json:"position,omitempty"`
+	Labels       []string `json:"labels,omitempty"`
 }
 
 type TaskQueryInput struct {
-	ProjectID  string   `json:"project_id,omitempty"`
-	Statuses   []string `json:"statuses,omitempty"`
-	Priorities []int64  `json:"priorities,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	TagMode    string   `json:"tag_mode,omitempty"`
-	AssigneeID string   `json:"assignee_id,omitempty"`
-	AssigneeMe bool     `json:"assignee_me,omitempty"`
-	Unassigned bool     `json:"unassigned,omitempty"`
-	Due        string   `json:"due,omitempty"`
-	DueBefore  *int64   `json:"due_before,omitempty"`
-	DueAfter   *int64   `json:"due_after,omitempty"`
-	Blocked    *bool    `json:"blocked,omitempty"`
-	Query      string   `json:"query,omitempty"`
-	Sort       string   `json:"sort,omitempty"`
-	Order      string   `json:"order,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	Cursor     string   `json:"cursor,omitempty"`
+	ProjectID       string   `json:"project_id,omitempty"`
+	ParentTaskID    string   `json:"parent_task_id,omitempty"`
+	TopLevelOnly    bool     `json:"top_level_only,omitempty"`
+	Statuses        []string `json:"statuses,omitempty"`
+	IncludeClosed   bool     `json:"include_closed,omitempty"`
+	IncludeDeferred bool     `json:"include_deferred,omitempty"`
+	IncludeDeleted  bool     `json:"include_deleted,omitempty"`
+	Priorities      []int64  `json:"priorities,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	TagMode         string   `json:"tag_mode,omitempty"`
+	AssigneeID      string   `json:"assignee_id,omitempty"`
+	AssigneeMe      bool     `json:"assignee_me,omitempty"`
+	Unassigned      bool     `json:"unassigned,omitempty"`
+	Due             string   `json:"due,omitempty"`
+	DueBefore       *int64   `json:"due_before,omitempty"`
+	DueAfter        *int64   `json:"due_after,omitempty"`
+	StartBefore     *int64   `json:"start_before,omitempty"`
+	StartAfter      *int64   `json:"start_after,omitempty"`
+	TZ              string   `json:"tz,omitempty"`
+	Blocked         *bool    `json:"blocked,omitempty"`
+	Deferred        *bool    `json:"deferred,omitempty"`
+	Ready           *bool    `json:"ready,omitempty"`
+	Query           string   `json:"query,omitempty"`
+	Sort            string   `json:"sort,omitempty"`
+	Order           string   `json:"order,omitempty"`
+	Limit           int      `json:"limit,omitempty"`
+	Cursor          string   `json:"cursor,omitempty"`
+	Include         []string `json:"include,omitempty"`
 }
 
 type MoveTaskInput struct {
@@ -524,6 +585,10 @@ func (c *Client) UpdateProject(ctx context.Context, idOrKey string, in UpdatePro
 	return out, raw, decodeInto(raw, &out)
 }
 
+func (c *Client) DeleteProject(ctx context.Context, idOrKey string) (RawResponse, error) {
+	return c.DoJSON(ctx, http.MethodDelete, "/api/v1/projects/"+url.PathEscape(idOrKey), nil, nil)
+}
+
 func (c *Client) CreateLabel(ctx context.Context, name string, color *string) (Label, RawResponse, error) {
 	body := map[string]any{"name": name}
 	if color != nil {
@@ -549,6 +614,19 @@ func (c *Client) ListLabels(ctx context.Context) ([]Label, RawResponse, error) {
 		return nil, raw, err
 	}
 	return out.Labels, raw, nil
+}
+
+func (c *Client) UpdateLabel(ctx context.Context, idOrName string, patch map[string]any) (Label, RawResponse, error) {
+	raw, err := c.DoJSON(ctx, http.MethodPatch, "/api/v1/labels/"+url.PathEscape(idOrName), patch, nil)
+	if err != nil {
+		return Label{}, raw, err
+	}
+	var out Label
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) DeleteLabel(ctx context.Context, idOrName string) (RawResponse, error) {
+	return c.DoJSON(ctx, http.MethodDelete, "/api/v1/labels/"+url.PathEscape(idOrName), nil, nil)
 }
 
 func (c *Client) CreateTask(ctx context.Context, in CreateTaskInput, idempotencyKey string) (Task, RawResponse, error) {
@@ -642,19 +720,119 @@ func (c *Client) DeleteTask(ctx context.Context, ref, ifMatch string) (Task, Raw
 	return c.mutateTaskWithOCC(ctx, http.MethodDelete, "/api/v1/tasks/"+url.PathEscape(ref), ref, ifMatch, nil)
 }
 
-func (c *Client) AddComment(ctx context.Context, ref, body, idempotencyKey string) (Event, RawResponse, error) {
+func (c *Client) RestoreTask(ctx context.Context, ref, explicitIfMatch string) (Task, RawResponse, error) {
+	ifMatch := NormalizeIfMatch(explicitIfMatch)
+	if ifMatch == "" {
+		res, _, err := c.QueryTasks(ctx, TaskQueryInput{
+			IncludeDeleted:  true,
+			IncludeClosed:   true,
+			IncludeDeferred: true,
+			Limit:           200,
+		})
+		if err == nil {
+			trimmed := strings.TrimSpace(ref)
+			for _, t := range res.Tasks {
+				if t.ID == trimmed || strings.EqualFold(t.ReadableID, trimmed) || "#"+strconv.FormatInt(t.Number, 10) == trimmed {
+					ifMatch = fmt.Sprintf(`"v%d"`, t.Version)
+					break
+				}
+			}
+		}
+	}
+	headers := map[string]string{}
+	if ifMatch != "" {
+		headers["If-Match"] = ifMatch
+	}
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/"+url.PathEscape(ref)+"/restore", map[string]any{}, headers)
+	if err != nil {
+		return Task{}, raw, err
+	}
+	var out Task
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) BulkCreateTasks(ctx context.Context, tasks []CreateTaskInput, idempotencyKey string) (BulkTaskResponse, RawResponse, error) {
 	headers := map[string]string{}
 	if idempotencyKey != "" {
 		headers["Idempotency-Key"] = idempotencyKey
 	}
-	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/"+url.PathEscape(ref)+"/comments", map[string]any{
-		"body": body,
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/bulk/create", map[string]any{
+		"tasks": tasks,
 	}, headers)
+	if err != nil {
+		return BulkTaskResponse{}, raw, err
+	}
+	var out BulkTaskResponse
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) BulkPatchTasks(ctx context.Context, items []map[string]any) (BulkTaskResponse, RawResponse, error) {
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/bulk/patch", map[string]any{
+		"items": items,
+	}, nil)
+	if err != nil {
+		return BulkTaskResponse{}, raw, err
+	}
+	var out BulkTaskResponse
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) BulkCompleteTasks(ctx context.Context, items []BulkCompleteItem) (BulkTaskResponse, RawResponse, error) {
+	resolved := make([]BulkCompleteItem, len(items))
+	for i, it := range items {
+		ifMatch, err := c.resolveIfMatch(ctx, it.Ref, it.IfMatch)
+		if err != nil {
+			return BulkTaskResponse{}, RawResponse{}, err
+		}
+		resolved[i] = BulkCompleteItem{
+			Ref:     it.Ref,
+			IfMatch: ifMatch,
+		}
+	}
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/bulk/complete", map[string]any{
+		"items": resolved,
+	}, nil)
+	if err != nil {
+		return BulkTaskResponse{}, raw, err
+	}
+	var out BulkTaskResponse
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) AddComment(ctx context.Context, ref, body, idempotencyKey string) (Event, RawResponse, error) {
+	return c.AddCommentReply(ctx, ref, body, nil, idempotencyKey)
+}
+
+func (c *Client) AddCommentReply(ctx context.Context, ref, body string, parentEventID *int64, idempotencyKey string) (Event, RawResponse, error) {
+	headers := map[string]string{}
+	if idempotencyKey != "" {
+		headers["Idempotency-Key"] = idempotencyKey
+	}
+	req := map[string]any{"body": body}
+	if parentEventID != nil {
+		req["parent_event_id"] = *parentEventID
+	}
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/"+url.PathEscape(ref)+"/comments", req, headers)
 	if err != nil {
 		return Event{}, raw, err
 	}
 	var out Event
 	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) UpdateComment(ctx context.Context, ref string, eventID int64, body string) (Event, RawResponse, error) {
+	raw, err := c.DoJSON(ctx, http.MethodPatch, "/api/v1/tasks/"+url.PathEscape(ref)+"/comments/"+strconv.FormatInt(eventID, 10), map[string]any{
+		"body": body,
+	}, nil)
+	if err != nil {
+		return Event{}, raw, err
+	}
+	var out Event
+	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) DeleteComment(ctx context.Context, ref string, eventID int64) (RawResponse, error) {
+	return c.DoJSON(ctx, http.MethodDelete, "/api/v1/tasks/"+url.PathEscape(ref)+"/comments/"+strconv.FormatInt(eventID, 10), nil, nil)
 }
 
 func (c *Client) QueryTaskEvents(ctx context.Context, ref string, after int64, category string, limit int) ([]Event, RawResponse, error) {
@@ -761,6 +939,32 @@ func (c *Client) LookupExternalRef(ctx context.Context, provider, externalID, en
 	}
 	var out ExternalRef
 	return out, raw, decodeInto(raw, &out)
+}
+
+func (c *Client) ListExternalRefs(ctx context.Context, entityType, entityID string) ([]ExternalRef, RawResponse, error) {
+	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/external-refs/query", map[string]any{
+		"entity_type": entityType,
+		"entity_id":   entityID,
+	}, nil)
+	if err != nil {
+		return nil, raw, err
+	}
+	var out struct {
+		ExternalRefs []ExternalRef `json:"external_refs"`
+	}
+	if err := decodeInto(raw, &out); err != nil {
+		return nil, raw, err
+	}
+	return out.ExternalRefs, raw, nil
+}
+
+func (c *Client) DeleteExternalRef(ctx context.Context, entityType, entityID, provider, externalID string) (RawResponse, error) {
+	return c.DoJSON(ctx, http.MethodDelete, "/api/v1/external-refs", map[string]any{
+		"entity_type": entityType,
+		"entity_id":   entityID,
+		"provider":    provider,
+		"external_id": externalID,
+	}, nil)
 }
 
 // WaitExitCode returns the Convene CLI exit code for a wait call:

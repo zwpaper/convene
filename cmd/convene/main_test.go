@@ -192,3 +192,192 @@ func itoa64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
+	ts := newCLITestServer(t)
+
+	exec := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		full := append([]string{
+			"--url", ts.URL,
+			"--tailscale-login", "alice@example.com",
+			"--tailscale-name", "Alice",
+			"--output", "json",
+		}, args...)
+		code := run(full, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := exec("project", "create", "--key", "BOOL", "--name", "Bool Test"); code != 0 {
+		t.Fatalf("project create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "BOOL", "--title", "Open"); code != 0 {
+		t.Fatalf("task 1 create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "BOOL", "--title", "Blocked"); code != 0 {
+		t.Fatalf("task 2 create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "dep-add", "TASK-2", "TASK-1"); code != 0 {
+		t.Fatalf("dep-add: %d %s", code, errStr)
+	}
+
+	// Verify all 5 forms of --blocked: false, true, =false, =true, bare --blocked.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantID   string
+		wantZero bool
+	}{
+		{name: "--blocked false", args: []string{"task", "query", "--project", "BOOL", "--blocked", "false"}, wantID: "TASK-1"},
+		{name: "--blocked=false", args: []string{"task", "query", "--project", "BOOL", "--blocked=false"}, wantID: "TASK-1"},
+		{name: "--blocked true", args: []string{"task", "query", "--project", "BOOL", "--blocked", "true"}, wantID: "TASK-2"},
+		{name: "--blocked=true", args: []string{"task", "query", "--project", "BOOL", "--blocked=true"}, wantID: "TASK-2"},
+		{name: "bare --blocked", args: []string{"task", "query", "--project", "BOOL", "--blocked"}, wantID: "TASK-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errStr := exec(tc.args...)
+			if code != 0 {
+				t.Fatalf("%v failed: code=%d err=%q", tc.args, code, errStr)
+			}
+			var res struct {
+				Tasks []struct {
+					ReadableID string `json:"readable_id"`
+				} `json:"tasks"`
+			}
+			if err := json.Unmarshal([]byte(out), &res); err != nil {
+				t.Fatalf("unmarshal: %v (%s)", err, out)
+			}
+			if len(res.Tasks) != 1 || res.Tasks[0].ReadableID != tc.wantID {
+				t.Fatalf("%v got tasks %+v, want [%s]", tc.args, res.Tasks, tc.wantID)
+			}
+		})
+	}
+
+	// Verify all 5 forms of --archived on project update without dropping positional "BOOL" or "false".
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		wantArchived bool
+	}{
+		{name: "bare --archived", args: []string{"project", "update", "--archived", "BOOL"}, wantArchived: true},
+		{name: "--archived false", args: []string{"project", "update", "--archived", "false", "BOOL"}, wantArchived: false},
+		{name: "--archived true", args: []string{"project", "update", "BOOL", "--archived", "true"}, wantArchived: true},
+		{name: "--archived=false", args: []string{"project", "update", "BOOL", "--archived=false"}, wantArchived: false},
+		{name: "--archived=true", args: []string{"project", "update", "BOOL", "--archived=true"}, wantArchived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errStr := exec(tc.args...)
+			if code != 0 {
+				t.Fatalf("%v failed: code=%d err=%q", tc.args, code, errStr)
+			}
+			var proj struct {
+				Key        string `json:"key"`
+				ArchivedAt *int64 `json:"archived_at"`
+			}
+			if err := json.Unmarshal([]byte(out), &proj); err != nil {
+				t.Fatalf("unmarshal: %v (%s)", err, out)
+			}
+			if proj.Key != "BOOL" || (proj.ArchivedAt != nil) != tc.wantArchived {
+				t.Fatalf("%v got %+v, want archived=%v", tc.args, proj, tc.wantArchived)
+			}
+		})
+	}
+}
+
+func TestConveneCLIV12Commands(t *testing.T) {
+	ts := newCLITestServer(t)
+
+	exec := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		full := append([]string{
+			"--url", ts.URL,
+			"--tailscale-login", "alice@example.com",
+			"--tailscale-name", "Alice",
+		}, args...)
+		code := run(full, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := exec("project", "create", "--key", "V12", "--name", "V12"); code != 0 {
+		t.Fatalf("project create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("label", "create", "--name", "old"); code != 0 {
+		t.Fatalf("label create: %d %s", code, errStr)
+	}
+	if code, out, errStr := exec("label", "update", "old", "--name", "renamed", "--color", "#112233"); code != 0 || !strings.Contains(out, "renamed") {
+		t.Fatalf("label update: %d out=%q err=%q", code, out, errStr)
+	}
+	if code, out, errStr := exec("label", "delete", "renamed"); code != 0 || !strings.Contains(out, "deleted label") {
+		t.Fatalf("label delete: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Parent & subtask creation + query flags (--parent, --top-level-only, --tz, --include-closed, --include-deferred, --include-deleted, --ready, --include).
+	if code, _, errStr := exec("task", "create", "--project", "V12", "--title", "Parent"); code != 0 {
+		t.Fatalf("create parent: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "V12", "--parent", "TASK-1", "--title", "Child"); code != 0 {
+		t.Fatalf("create child: %d %s", code, errStr)
+	}
+	if code, out, errStr := exec("task", "query", "--project", "V12", "--top-level-only", "--tz", "UTC", "--ready", "true", "--include", "subtasks"); code != 0 || !strings.Contains(out, "TASK-1") || strings.Contains(out, "TASK-2") {
+		t.Fatalf("query top-level-only: %d out=%q err=%q", code, out, errStr)
+	}
+	if code, out, errStr := exec("task", "query", "--parent", "TASK-1"); code != 0 || !strings.Contains(out, "TASK-2") {
+		t.Fatalf("query --parent: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Comment reply, edit, delete
+	if code, out, errStr := exec("--output", "json", "task", "comment", "TASK-1", "--body", "Root"); code != 0 {
+		t.Fatalf("comment: %d %s", code, errStr)
+	} else {
+		var ev struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.Unmarshal([]byte(out), &ev)
+		if code, out2, errStr := exec("task", "comment", "TASK-1", "--body", "Reply", "--parent-event-id", itoa64(ev.ID)); code != 0 || !strings.Contains(out2, "comment.created") {
+			t.Fatalf("comment reply: %d out=%q err=%q", code, out2, errStr)
+		}
+		if code, out2, errStr := exec("task", "comment-edit", "TASK-1", itoa64(ev.ID), "--body", "Edited"); code != 0 || !strings.Contains(out2, "Edited") {
+			t.Fatalf("comment-edit: %d out=%q err=%q", code, out2, errStr)
+		}
+		if code, out2, errStr := exec("task", "comment-delete", "TASK-1", itoa64(ev.ID)); code != 0 || !strings.Contains(out2, "deleted comment") {
+			t.Fatalf("comment-delete: %d out=%q err=%q", code, out2, errStr)
+		}
+	}
+
+	// Delete + query --include-deleted + restore
+	if code, _, errStr := exec("task", "delete", "TASK-2"); code != 0 {
+		t.Fatalf("task delete: %d %s", code, errStr)
+	}
+	if code, out, errStr := exec("task", "query", "--project", "V12", "--include-deleted"); code != 0 || !strings.Contains(out, "TASK-2") {
+		t.Fatalf("query --include-deleted: %d out=%q err=%q", code, out, errStr)
+	}
+	if code, out, errStr := exec("task", "restore", "TASK-2", "--if-match", "v2"); code != 0 || !strings.Contains(out, "v3") {
+		t.Fatalf("task restore: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Bulk complete
+	if code, out, errStr := exec("task", "bulk-complete", "TASK-1:v1", "TASK-2"); code != 0 || !strings.Contains(out, "ok TASK-1") || !strings.Contains(out, "ok TASK-2") {
+		t.Fatalf("task bulk-complete: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Query --include-closed sees completed tasks
+	if code, out, errStr := exec("task", "query", "--project", "V12", "--include-closed"); code != 0 || !strings.Contains(out, "TASK-1") {
+		t.Fatalf("query --include-closed: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Ref list & delete
+	if code, _, errStr := exec("ref", "upsert", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "gh", "--external-id", "10"); code != 0 {
+		t.Fatalf("ref upsert: %d %s", code, errStr)
+	}
+	if code, out, errStr := exec("ref", "list", "--entity-type", "task", "--entity-id", "TASK-1"); code != 0 || !strings.Contains(out, "gh:10") {
+		t.Fatalf("ref list: %d out=%q err=%q", code, out, errStr)
+	}
+	if code, out, errStr := exec("ref", "delete", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "gh", "--external-id", "10"); code != 0 || !strings.Contains(out, "deleted ref") {
+		t.Fatalf("ref delete: %d out=%q err=%q", code, out, errStr)
+	}
+
+	// Project delete
+	if code, out, errStr := exec("project", "delete", "V12"); code != 0 || !strings.Contains(out, "deleted project V12") {
+		t.Fatalf("project delete: %d out=%q err=%q", code, out, errStr)
+	}
+}

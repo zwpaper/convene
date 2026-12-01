@@ -1170,3 +1170,591 @@ func TestV11WaitZeroTimeoutPollOnceAndQueryUnknownProject404(t *testing.T) {
 		}
 	}
 }
+
+func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice", Avatar: "https://example.com/a.png"}
+	coder := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "coder"}
+
+	var meCoder struct {
+		Actor struct {
+			ID string `json:"id"`
+		} `json:"actor"`
+	}
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", coder, nil, nil), &meCoder)
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "ENR", "name": "Enrichment",
+	}, nil), &proj)
+
+	// Create parent task (TASK-1), blocker task (TASK-2), and child task (TASK-3) with coder as assignee.
+	var parent, blocker, child service.TaskView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id":  proj.ID,
+		"title":       "Fix TASK-12 and foo-bar",
+		"description": `Searchable a:b "unclosed AND OR NOT`,
+		"labels":      []string{"backend"},
+	}, nil), &parent)
+	if parent.CreatedByActor == nil || parent.CreatedByActor.Handle != "alice" || parent.CreatedByActor.Via != nil {
+		t.Fatalf("unexpected human CreatedByActor: %+v", parent.CreatedByActor)
+	}
+	if parent.LastEventID <= 0 {
+		t.Fatalf("expected positive LastEventID on create, got %d", parent.LastEventID)
+	}
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Blocker",
+	}, nil), &blocker)
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", coder, map[string]any{
+		"project_id":     proj.ID,
+		"parent_task_id": parent.ReadableID,
+		"title":          "Subtask",
+		"assignee_id":    meCoder.Actor.ID,
+	}, nil), &child)
+	if child.CreatedByActor == nil || child.CreatedByActor.Handle != "alice/coder" || child.CreatedByActor.Via == nil || *child.CreatedByActor.Via != "alice" {
+		t.Fatalf("unexpected profiled CreatedByActor: %+v", child.CreatedByActor)
+	}
+	if child.AssigneeActor == nil || child.AssigneeActor.Via == nil || *child.AssigneeActor.Via != "alice" {
+		t.Fatalf("unexpected profiled AssigneeActor: %+v", child.AssigneeActor)
+	}
+
+	// Add dependency: parent depends on blocker; add external ref on parent.
+	env.do(http.MethodPost, "/api/v1/tasks/"+parent.ReadableID+"/dependencies", alice, map[string]any{
+		"depends_on": blocker.ReadableID,
+	}, nil).Body.Close()
+	env.do(http.MethodPost, "/api/v1/external-refs", alice, map[string]any{
+		"entity_type": "task",
+		"entity_id":   parent.ReadableID,
+		"provider":    "github",
+		"external_id": "org/repo#12",
+	}, nil).Body.Close()
+
+	// GET with all includes: labels, dependencies (includes both dependencies & dependents!), external_refs, subtasks.
+	var gotParent service.TaskView
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/tasks/"+parent.ReadableID+"?include=labels,dependencies,external_refs,subtasks", alice, nil, nil), &gotParent)
+	if len(gotParent.Labels) != 1 || len(gotParent.Dependencies) != 1 || len(gotParent.ExternalRefs) != 1 || len(gotParent.Subtasks) != 1 {
+		t.Fatalf("GET includes mismatch: labels=%d deps=%d refs=%d subs=%d",
+			len(gotParent.Labels), len(gotParent.Dependencies), len(gotParent.ExternalRefs), len(gotParent.Subtasks))
+	}
+	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Via == nil {
+		t.Fatalf("unexpected subtask enrichment: %+v", gotParent.Subtasks)
+	}
+
+	var gotBlocker service.TaskView
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/tasks/"+blocker.ReadableID+"?include=dependencies", alice, nil, nil), &gotBlocker)
+	if len(gotBlocker.Dependents) != 1 || gotBlocker.Dependents[0].ID != parent.ID {
+		t.Fatalf("expected blocker.Dependents to contain parent, got %+v", gotBlocker.Dependents)
+	}
+
+	// Query with includes + FTS5 edge-case strings (never 500!).
+	for _, fts := range []string{"TASK-12", "foo-bar", "a:b", `"unclosed`, "AND OR NOT"} {
+		var qRes service.TaskQueryResult
+		r := env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+			"project_id": proj.ID,
+			"query":      fts,
+			"include":    []string{"labels", "dependencies", "external_refs", "subtasks"},
+		}, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("FTS query %q status = %d, want 200", fts, r.StatusCode)
+		}
+		decodeBody(t, r, &qRes)
+		if len(qRes.Tasks) != 1 || qRes.Tasks[0].ID != parent.ID {
+			t.Fatalf("FTS query %q returned %+v, want [%s]", fts, qRes.Tasks, parent.ID)
+		}
+		if len(qRes.Tasks[0].Labels) != 1 || len(qRes.Tasks[0].Dependencies) != 1 || len(qRes.Tasks[0].ExternalRefs) != 1 || len(qRes.Tasks[0].Subtasks) != 1 {
+			t.Fatalf("query includes mismatch for %q: %+v", fts, qRes.Tasks[0])
+		}
+	}
+
+	// EventView includes inline actor.
+	var evRes struct {
+		Events []service.EventView `json:"events"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+child.ReadableID+"/events/query", alice, map[string]any{"after": 0}, nil), &evRes)
+	if len(evRes.Events) == 0 || evRes.Events[0].Actor == nil || evRes.Events[0].Actor.Via == nil || *evRes.Events[0].Actor.Via != "alice" {
+		t.Fatalf("expected EventView with enriched actor, got %+v", evRes.Events)
+	}
+}
+
+func TestV12CompleteCRUDLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "CRUD", "name": "CRUD",
+	}, nil), &proj)
+
+	// Labels CRUD: create, patch (rename + color), conflict 409, delete 204.
+	var lbl map[string]any
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/labels", alice, map[string]any{"name": "bug", "color": "#ff0000"}, nil), &lbl)
+	lblID := lbl["id"].(string)
+
+	env.do(http.MethodPost, "/api/v1/labels", alice, map[string]any{"name": "feature"}, nil).Body.Close()
+
+	rLblDup := env.do(http.MethodPatch, "/api/v1/labels/"+lblID, alice, map[string]any{"name": "feature"}, nil)
+	if rLblDup.StatusCode != http.StatusConflict {
+		t.Fatalf("label duplicate rename status = %d, want 409", rLblDup.StatusCode)
+	}
+	rLblDup.Body.Close()
+
+	rLblPatch := env.do(http.MethodPatch, "/api/v1/labels/"+lblID, alice, map[string]any{"name": "defect", "color": "#00ff00"}, nil)
+	if rLblPatch.StatusCode != http.StatusOK {
+		t.Fatalf("label patch status = %d", rLblPatch.StatusCode)
+	}
+	decodeBody(t, rLblPatch, &lbl)
+	if lbl["name"] != "defect" || lbl["color"] != "#00ff00" {
+		t.Fatalf("unexpected patched label: %+v", lbl)
+	}
+
+	rLblDel := env.do(http.MethodDelete, "/api/v1/labels/"+lblID, alice, nil, nil)
+	if rLblDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("label delete status = %d, want 204", rLblDel.StatusCode)
+	}
+	rLblDel.Body.Close()
+
+	rLblDelMissing := env.do(http.MethodDelete, "/api/v1/labels/"+lblID, alice, nil, nil)
+	if rLblDelMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("label delete missing status = %d, want 404", rLblDelMissing.StatusCode)
+	}
+	rLblDelMissing.Body.Close()
+
+	// Task soft-delete + include_deleted + restore.
+	var task service.TaskView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Restorable",
+	}, nil), &task)
+
+	// Restore on non-deleted task -> 409.
+	rRestoreActive := env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/restore", alice, map[string]any{}, map[string]string{
+		"If-Match": `"v1"`,
+	})
+	if rRestoreActive.StatusCode != http.StatusConflict {
+		t.Fatalf("restore non-deleted status = %d, want 409", rRestoreActive.StatusCode)
+	}
+	rRestoreActive.Body.Close()
+
+	// Soft-delete -> v2.
+	rDel := env.do(http.MethodDelete, "/api/v1/tasks/"+task.ReadableID, alice, nil, map[string]string{"If-Match": `"v1"`})
+	if rDel.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d", rDel.StatusCode)
+	}
+	rDel.Body.Close()
+
+	// Default query excludes deleted; include_deleted=true includes it.
+	var qDef, qIncDel service.TaskQueryResult
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{"project_id": proj.ID}, nil), &qDef)
+	if len(qDef.Tasks) != 0 {
+		t.Fatalf("expected 0 tasks in default query after delete, got %d", len(qDef.Tasks))
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{"project_id": proj.ID, "include_deleted": true}, nil), &qIncDel)
+	if len(qIncDel.Tasks) != 1 || qIncDel.Tasks[0].DeletedAt == nil {
+		t.Fatalf("expected 1 deleted task with include_deleted=true, got %+v", qIncDel.Tasks)
+	}
+
+	// Restore missing If-Match -> 428; stale If-Match -> 412; valid v2 -> 200 v3.
+	r428 := env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/restore", alice, map[string]any{}, nil)
+	if r428.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("restore without If-Match = %d, want 428", r428.StatusCode)
+	}
+	r428.Body.Close()
+
+	r412 := env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/restore", alice, map[string]any{}, map[string]string{"If-Match": `"v1"`})
+	if r412.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("restore stale If-Match = %d, want 412", r412.StatusCode)
+	}
+	r412.Body.Close()
+
+	rRestore := env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/restore", alice, map[string]any{}, map[string]string{"If-Match": `"v2"`})
+	if rRestore.StatusCode != http.StatusOK || rRestore.Header.Get("ETag") != `"v3"` {
+		t.Fatalf("restore status=%d etag=%q", rRestore.StatusCode, rRestore.Header.Get("ETag"))
+	}
+	var restored service.TaskView
+	decodeBody(t, rRestore, &restored)
+	if restored.DeletedAt != nil || restored.Version != 3 {
+		t.Fatalf("unexpected restored task: %+v", restored)
+	}
+
+	// External refs query & delete.
+	env.do(http.MethodPost, "/api/v1/external-refs", alice, map[string]any{
+		"entity_type": "task", "entity_id": task.ReadableID, "provider": "linear", "external_id": "LIN-1",
+	}, nil).Body.Close()
+
+	var extList struct {
+		ExternalRefs []map[string]any `json:"external_refs"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/external-refs/query", alice, map[string]any{
+		"entity_type": "task", "entity_id": task.ReadableID,
+	}, nil), &extList)
+	if len(extList.ExternalRefs) != 1 {
+		t.Fatalf("expected 1 external ref, got %+v", extList.ExternalRefs)
+	}
+
+	rExtDel := env.do(http.MethodDelete, "/api/v1/external-refs", alice, map[string]any{
+		"entity_type": "task", "entity_id": task.ReadableID, "provider": "linear", "external_id": "LIN-1",
+	}, nil)
+	if rExtDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete external ref status = %d, want 204", rExtDel.StatusCode)
+	}
+	rExtDel.Body.Close()
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/external-refs/query", alice, map[string]any{
+		"entity_type": "task", "entity_id": task.ReadableID,
+	}, nil), &extList)
+	if len(extList.ExternalRefs) != 0 {
+		t.Fatalf("expected 0 external refs after delete, got %+v", extList.ExternalRefs)
+	}
+
+	// Add threaded comment reply on task, then delete project -> verifies FK cleanup works!
+	var c1 map[string]any
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/comments", alice, map[string]any{"body": "root"}, nil), &c1)
+	rootID := int64(c1["id"].(float64))
+	env.do(http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/comments", alice, map[string]any{"body": "reply", "parent_event_id": rootID}, nil).Body.Close()
+
+	rProjDel := env.do(http.MethodDelete, "/api/v1/projects/"+proj.ID, alice, nil, nil)
+	if rProjDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete project status = %d, want 204", rProjDel.StatusCode)
+	}
+	rProjDel.Body.Close()
+
+	rProjGet := env.do(http.MethodGet, "/api/v1/projects/"+proj.ID, alice, nil, nil)
+	if rProjGet.StatusCode != http.StatusNotFound {
+		t.Fatalf("get deleted project status = %d, want 404", rProjGet.StatusCode)
+	}
+	rProjGet.Body.Close()
+}
+
+func TestV12StartAtValidationReadyAndTimezoneQuery(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "TIME", "name": "Time",
+	}, nil), &proj)
+
+	nowMs := time.Now().UnixMilli()
+	// start_at > due_at rejected on create -> 400.
+	rBadCreate := env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Invalid window",
+		"start_at":   nowMs + 10000,
+		"due_at":     nowMs + 1000,
+	}, nil)
+	if rBadCreate.StatusCode != http.StatusBadRequest {
+		t.Fatalf("create start_at > due_at = %d, want 400", rBadCreate.StatusCode)
+	}
+	rBadCreate.Body.Close()
+
+	// Create valid task and check PatchTask start_at > due_at -> 400.
+	var tReady, tDeferred, tDone service.TaskView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Ready",
+		"start_at":   nowMs - 60_000,
+		"due_at":     nowMs + 600_000,
+	}, nil), &tReady)
+
+	rBadPatch := env.do(http.MethodPatch, "/api/v1/tasks/"+tReady.ReadableID, alice, map[string]any{
+		"start_at": nowMs + 999_000,
+	}, map[string]string{"If-Match": `"v1"`})
+	if rBadPatch.StatusCode != http.StatusBadRequest {
+		t.Fatalf("patch start_at > due_at = %d, want 400", rBadPatch.StatusCode)
+	}
+	rBadPatch.Body.Close()
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Deferred",
+		"start_at":   nowMs + 3_600_000,
+	}, nil), &tDeferred)
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Done",
+		"status":     "done",
+	}, nil), &tDone)
+
+	// Default query returns only tReady.
+	var qRes service.TaskQueryResult
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{"project_id": proj.ID}, nil), &qRes)
+	if len(qRes.Tasks) != 1 || qRes.Tasks[0].ID != tReady.ID {
+		t.Fatalf("default query = %+v, want [%s]", qRes.Tasks, tReady.ID)
+	}
+
+	// ready: true excludes deferred & done; include_closed + include_deferred returns all 3.
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id":       proj.ID,
+		"include_closed":   true,
+		"include_deferred": true,
+		"sort":             "start_at:asc",
+	}, nil), &qRes)
+	if len(qRes.Tasks) != 3 {
+		t.Fatalf("include_closed+include_deferred = %d, want 3", len(qRes.Tasks))
+	}
+
+	// Invalid tz -> 400.
+	rBadTZ := env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id": proj.ID,
+		"tz":         "Not/A_Zone",
+	}, nil)
+	if rBadTZ.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid tz status = %d, want 400", rBadTZ.StatusCode)
+	}
+	rBadTZ.Body.Close()
+}
+
+func TestV12CollaborationTrioCommentsHierarchyAndBulk(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "G6", "name": "Collaboration Trio",
+	}, nil), &proj)
+
+	// 1. Bulk create (with idempotency + >100 limit check + partial error).
+	tooMany := make([]map[string]any, 101)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{"project_id": proj.ID, "title": fmt.Sprintf("T%d", i)}
+	}
+	rOver := env.do(http.MethodPost, "/api/v1/tasks/bulk/create", alice, map[string]any{"tasks": tooMany}, nil)
+	if rOver.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bulk create >100 status = %d, want 400", rOver.StatusCode)
+	}
+	rOver.Body.Close()
+
+	bulkReq := map[string]any{
+		"tasks": []map[string]any{
+			{"project_id": proj.ID, "title": "Root A"},
+			{"project_id": proj.ID, "title": ""}, // invalid title -> per-item 400
+			{"project_id": proj.ID, "title": "Blocker B"},
+		},
+	}
+	rBulk1 := env.do(http.MethodPost, "/api/v1/tasks/bulk/create", alice, bulkReq, map[string]string{
+		"Idempotency-Key": "bulk-1",
+	})
+	if rBulk1.StatusCode != http.StatusOK {
+		t.Fatalf("bulk create status = %d", rBulk1.StatusCode)
+	}
+	var bulkRes service.BulkTaskResponse
+	decodeBody(t, rBulk1, &bulkRes)
+	if len(bulkRes.Results) != 3 || !bulkRes.Results[0].OK || bulkRes.Results[1].OK || !bulkRes.Results[2].OK {
+		t.Fatalf("unexpected bulk create results: %+v", bulkRes.Results)
+	}
+	if bulkRes.Results[1].Status != http.StatusBadRequest || bulkRes.Results[1].Error == nil || bulkRes.Results[1].Error.Code != "validation_error" {
+		t.Fatalf("unexpected bulk item 1 error: %+v", bulkRes.Results[1])
+	}
+
+	// Replay with same Idempotency-Key returns same response.
+	rBulkReplay := env.do(http.MethodPost, "/api/v1/tasks/bulk/create", alice, bulkReq, map[string]string{
+		"Idempotency-Key": "bulk-1",
+	})
+	if rBulkReplay.StatusCode != http.StatusOK || rBulkReplay.Header.Get("Idempotency-Replayed") != "true" {
+		t.Fatalf("bulk create replay failed: status=%d replayed=%q", rBulkReplay.StatusCode, rBulkReplay.Header.Get("Idempotency-Replayed"))
+	}
+	rBulkReplay.Body.Close()
+
+	rootA := bulkRes.Results[0].Task
+	blockerB := bulkRes.Results[2].Task
+
+	// 2. Hierarchy: create child under Root A, create grandchild under child, reject ancestor cycle!
+	var child, grandchild service.TaskView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id":     proj.ID,
+		"parent_task_id": rootA.ReadableID,
+		"title":          "Child",
+	}, nil), &child)
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id":     proj.ID,
+		"parent_task_id": child.ReadableID,
+		"title":          "Grandchild",
+	}, nil), &grandchild)
+
+	// Setting Root A's parent to Grandchild -> 422 hierarchy_cycle!
+	rCycle := env.do(http.MethodPatch, "/api/v1/tasks/"+rootA.ReadableID, alice, map[string]any{
+		"parent_task_id": grandchild.ReadableID,
+	}, map[string]string{"If-Match": `"v1"`})
+	if rCycle.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("hierarchy cycle status = %d, want 422", rCycle.StatusCode)
+	}
+	var hProb httpapi.Problem
+	decodeBody(t, rCycle, &hProb)
+	if hProb.Code != "hierarchy_cycle" {
+		t.Fatalf("hierarchy cycle code = %q, want hierarchy_cycle", hProb.Code)
+	}
+
+	// Self-parent -> 422 hierarchy_cycle.
+	rSelfCycle := env.do(http.MethodPatch, "/api/v1/tasks/"+rootA.ReadableID, alice, map[string]any{
+		"parent_task_id": rootA.ReadableID,
+	}, map[string]string{"If-Match": `"v1"`})
+	if rSelfCycle.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("self parent cycle status = %d, want 422", rSelfCycle.StatusCode)
+	}
+	rSelfCycle.Body.Close()
+
+	// Query top_level_only vs parent_task_id.
+	var topRes, subRes service.TaskQueryResult
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id":     proj.ID,
+		"top_level_only": true,
+	}, nil), &topRes)
+	if len(topRes.Tasks) != 2 { // rootA and blockerB
+		t.Fatalf("top_level_only count = %d, want 2", len(topRes.Tasks))
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"parent_task_id": rootA.ReadableID,
+	}, nil), &subRes)
+	if len(subRes.Tasks) != 1 || subRes.Tasks[0].ID != child.ID {
+		t.Fatalf("parent_task_id query = %+v, want [%s]", subRes.Tasks, child.ID)
+	}
+
+	// Clear parent_task_id with null on PATCH.
+	rClearParent := env.do(http.MethodPatch, "/api/v1/tasks/"+grandchild.ReadableID, alice, map[string]any{
+		"parent_task_id": nil,
+	}, map[string]string{"If-Match": `"v1"`})
+	if rClearParent.StatusCode != http.StatusOK {
+		t.Fatalf("clear parent status = %d", rClearParent.StatusCode)
+	}
+	decodeBody(t, rClearParent, &grandchild)
+	if grandchild.ParentTaskID != nil || grandchild.Version != 2 {
+		t.Fatalf("expected cleared parent_task_id and v2, got %+v", grandchild)
+	}
+
+	// 3. Comments: threaded reply + edit + soft-delete + rejection on deleted/non-comment.
+	var rootComment service.EventView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/comments", alice, map[string]any{
+		"body": "Initial comment",
+	}, nil), &rootComment)
+
+	// Reply to activity event (event 1 = task.created) -> 400.
+	rBadReply := env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/comments", alice, map[string]any{
+		"body":            "bad reply",
+		"parent_event_id": 1,
+	}, nil)
+	if rBadReply.StatusCode != http.StatusBadRequest {
+		t.Fatalf("reply to activity event = %d, want 400", rBadReply.StatusCode)
+	}
+	rBadReply.Body.Close()
+
+	var replyComment service.EventView
+	rReply := env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/comments", alice, map[string]any{
+		"body":            "Threaded reply",
+		"parent_event_id": rootComment.ID,
+	}, nil)
+	if rReply.StatusCode != http.StatusCreated {
+		t.Fatalf("threaded reply status = %d", rReply.StatusCode)
+	}
+	decodeBody(t, rReply, &replyComment)
+	if replyComment.ParentEventID == nil || *replyComment.ParentEventID != rootComment.ID {
+		t.Fatalf("expected parent_event_id=%d, got %+v", rootComment.ID, replyComment)
+	}
+
+	// Edit comment -> updates payload & edited_at, emits comment.updated.
+	rEdit := env.do(http.MethodPatch, fmt.Sprintf("/api/v1/tasks/%s/comments/%d", rootA.ReadableID, rootComment.ID), alice, map[string]any{
+		"body": "Edited comment",
+	}, nil)
+	if rEdit.StatusCode != http.StatusOK {
+		t.Fatalf("edit comment status = %d", rEdit.StatusCode)
+	}
+	var edited service.EventView
+	decodeBody(t, rEdit, &edited)
+	if edited.EditedAt == nil || !strings.Contains(edited.Payload, "Edited comment") {
+		t.Fatalf("unexpected edited comment: %+v", edited)
+	}
+
+	// Delete comment -> 204, redacted payload, subsequent edit -> 409.
+	rDelC := env.do(http.MethodDelete, fmt.Sprintf("/api/v1/tasks/%s/comments/%d", rootA.ReadableID, rootComment.ID), alice, nil, nil)
+	if rDelC.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete comment status = %d, want 204", rDelC.StatusCode)
+	}
+	rDelC.Body.Close()
+
+	rEditDel := env.do(http.MethodPatch, fmt.Sprintf("/api/v1/tasks/%s/comments/%d", rootA.ReadableID, rootComment.ID), alice, map[string]any{
+		"body": "Too late",
+	}, nil)
+	if rEditDel.StatusCode != http.StatusConflict {
+		t.Fatalf("edit deleted comment status = %d, want 409", rEditDel.StatusCode)
+	}
+	rEditDel.Body.Close()
+
+	// Verify redacted comment in events/query.
+	var evAfterDel struct {
+		Events []service.EventView `json:"events"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/events/query", alice, map[string]any{"after": 0}, nil), &evAfterDel)
+	var foundDeleted bool
+	for _, ev := range evAfterDel.Events {
+		if ev.ID == rootComment.ID {
+			if ev.DeletedAt == nil || ev.Payload != `{"body":"","deleted":true}` {
+				t.Fatalf("expected redacted deleted comment, got %+v", ev)
+			}
+			foundDeleted = true
+		}
+	}
+	if !foundDeleted {
+		t.Fatal("deleted comment missing from events/query")
+	}
+
+	// 4. Bulk patch & bulk complete (with OCC conflict + task.unblocked wakeup!).
+	env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/dependencies", alice, map[string]any{
+		"depends_on": blockerB.ReadableID,
+	}, nil).Body.Close()
+
+	rBulkPatch := env.do(http.MethodPost, "/api/v1/tasks/bulk/patch", alice, map[string]any{
+		"items": []map[string]any{
+			{"ref": rootA.ReadableID, "if_match": "v1", "title": "Root A Patched"},
+			{"ref": grandchild.ReadableID, "if_match": "v1", "title": "Stale"}, // grandchild is v2!
+		},
+	}, nil)
+	if rBulkPatch.StatusCode != http.StatusOK {
+		t.Fatalf("bulk patch status = %d", rBulkPatch.StatusCode)
+	}
+	var patchRes service.BulkTaskResponse
+	decodeBody(t, rBulkPatch, &patchRes)
+	if !patchRes.Results[0].OK || patchRes.Results[0].Task.Version != 2 || patchRes.Results[1].OK || patchRes.Results[1].Status != http.StatusPreconditionFailed || patchRes.Results[1].Error.Current == nil {
+		t.Fatalf("unexpected bulk patch results: %+v", patchRes.Results)
+	}
+
+	// Bulk complete blockerB -> unblocks rootA!
+	rBulkComp := env.do(http.MethodPost, "/api/v1/tasks/bulk/complete", alice, map[string]any{
+		"items": []map[string]any{
+			{"ref": blockerB.ReadableID, "if_match": "v1"},
+		},
+	}, nil)
+	if rBulkComp.StatusCode != http.StatusOK {
+		t.Fatalf("bulk complete status = %d", rBulkComp.StatusCode)
+	}
+	var compRes service.BulkTaskResponse
+	decodeBody(t, rBulkComp, &compRes)
+	if len(compRes.Results) != 1 || !compRes.Results[0].OK || compRes.Results[0].Task.Status != "done" {
+		t.Fatalf("unexpected bulk complete result: %+v", compRes.Results)
+	}
+
+	// Verify task.unblocked event on rootA.
+	var evRoot struct {
+		Events []service.EventView `json:"events"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+rootA.ReadableID+"/events/query", alice, map[string]any{"after": 0}, nil), &evRoot)
+	var unblocked bool
+	for _, ev := range evRoot.Events {
+		if ev.Type == "task.unblocked" {
+			unblocked = true
+		}
+	}
+	if !unblocked {
+		t.Fatalf("expected task.unblocked on rootA after bulk complete, got %+v", evRoot.Events)
+	}
+}

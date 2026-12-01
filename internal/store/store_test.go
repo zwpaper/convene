@@ -645,12 +645,13 @@ func TestDependencyCycleDetectionAndBlockedFilter(t *testing.T) {
 		t.Fatalf("expected only task A in blocked=true results, got %+v", resBlocked.Tasks)
 	}
 
-	// QueryTasks(Blocked: false) returns B, C, D.
+	// QueryTasks(Blocked: false) with IncludeClosed returns B, C, D.
 	blockedFalse := false
 	resUnblocked, err := s.QueryTasks(ctx, store.TaskQuery{
-		ProjectID: project.ID,
-		Blocked:   &blockedFalse,
-		Sort:      "number:asc",
+		ProjectID:     project.ID,
+		Blocked:       &blockedFalse,
+		IncludeClosed: true,
+		Sort:          "number:asc",
 	})
 	if err != nil {
 		t.Fatalf("QueryTasks(Blocked=false): %v", err)
@@ -862,6 +863,139 @@ func TestFTS5SearchAndDynamicQueryTasks(t *testing.T) {
 	// Reject disallowed sort column.
 	if _, err := s.QueryTasks(ctx, store.TaskQuery{Sort: "title:asc"}); err == nil {
 		t.Fatal("expected error for non-whitelisted sort column")
+	}
+}
+
+func TestFTS5SafeSearchEdgeCases(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	_, actor, project := seedActorAndProject(t, s)
+	now := time.Now().UnixMilli()
+
+	t1 := createTaskHelper(t, s, project.ID, actor.ID, "Fix TASK-12 regression", "Handle foo-bar and a:b syntax", "todo", 1, nil, nil, 100, now)
+	t2 := createTaskHelper(t, s, project.ID, actor.ID, `Handle "unclosed quote`, "Boolean AND OR NOT keywords", "todo", 1, nil, nil, 200, now+1)
+
+	cases := []struct {
+		name   string
+		query  string
+		wantID string
+	}{
+		{name: "hyphenated task ref", query: "TASK-12", wantID: t1.ID},
+		{name: "hyphenated words", query: "foo-bar", wantID: t1.ID},
+		{name: "colon operator", query: "a:b", wantID: t1.ID},
+		{name: "unclosed quote", query: `"unclosed`, wantID: t2.ID},
+		{name: "boolean keywords", query: "AND OR NOT", wantID: t2.ID},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := s.QueryTasks(ctx, store.TaskQuery{Query: tc.query})
+			if err != nil {
+				t.Fatalf("QueryTasks(%q) unexpected error: %v", tc.query, err)
+			}
+			if len(res.Tasks) != 1 || res.Tasks[0].ID != tc.wantID {
+				t.Fatalf("QueryTasks(%q) = %+v, want task %s", tc.query, res.Tasks, tc.wantID)
+			}
+		})
+	}
+
+	// Additional punctuation / quote-only queries must never error with 500.
+	for _, q := range []string{`""`, `"`, `*`, `(foo)`, `^bar`} {
+		if _, err := s.QueryTasks(ctx, store.TaskQuery{Query: q}); err != nil && !errors.Is(err, store.ErrInvalidQuery) {
+			t.Fatalf("QueryTasks(%q) unexpected non-ErrInvalidQuery error: %v", q, err)
+		}
+	}
+}
+
+func TestDefaultQueryClosedDeferredTimezoneAndHierarchy(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	_, actor, project := seedActorAndProject(t, s)
+
+	// 2026-05-10 22:00:00 UTC -> in America/New_York (UTC-4) it's 2026-05-10 18:00;
+	// in Asia/Tokyo (UTC+9) it's 2026-05-11 07:00!
+	nowTime := time.Date(2026, 5, 10, 22, 0, 0, 0, time.UTC)
+	nowMs := nowTime.UnixMilli()
+
+	// Due at 2026-05-11 02:00:00 UTC -> May 10 22:00 in New York ("today" in NY), May 11 11:00 in Tokyo ("today" in Tokyo, NOT today in UTC).
+	dueNYToday := time.Date(2026, 5, 11, 2, 0, 0, 0, time.UTC).UnixMilli()
+
+	tOpen := createTaskHelper(t, s, project.ID, actor.ID, "Open ready", "", "todo", 1, nil, &dueNYToday, 100, nowMs)
+	tDone := createTaskHelper(t, s, project.ID, actor.ID, "Done task", "", "done", 1, nil, nil, 200, nowMs+1)
+	tCancelled := createTaskHelper(t, s, project.ID, actor.ID, "Cancelled task", "", "cancelled", 1, nil, nil, 300, nowMs+2)
+
+	// Deferred task with start_at in future.
+	futureStart := nowMs + 3600_000
+	futureID, _ := store.NewUUIDv7()
+	var tDeferred sqlcgen.Task
+	err := s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		n, err := q.NextTaskNumber(ctx)
+		if err != nil {
+			return err
+		}
+		tDeferred, err = q.CreateTask(ctx, sqlcgen.CreateTaskParams{
+			ID:        futureID,
+			Number:    n,
+			ProjectID: project.ID,
+			Title:     "Deferred task",
+			Status:    "todo",
+			Priority:  1,
+			StartAt:   &futureStart,
+			Position:  400,
+			CreatedBy: actor.ID,
+			UpdatedBy: actor.ID,
+			CreatedAt: nowMs + 3,
+			UpdatedAt: nowMs + 3,
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("create deferred task: %v", err)
+	}
+
+	// Default query excludes done, cancelled, AND future-deferred tasks.
+	defRes, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, Now: &nowMs})
+	if err != nil {
+		t.Fatalf("default QueryTasks: %v", err)
+	}
+	if len(defRes.Tasks) != 1 || defRes.Tasks[0].ID != tOpen.ID {
+		t.Fatalf("default QueryTasks = %+v, want [%s]", defRes.Tasks, tOpen.ID)
+	}
+
+	// IncludeClosed=true includes done & cancelled.
+	closedRes, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, IncludeClosed: true, Now: &nowMs})
+	if err != nil || len(closedRes.Tasks) != 3 {
+		t.Fatalf("IncludeClosed=true = (%d, %v), want 3", len(closedRes.Tasks), err)
+	}
+	_ = tDone
+	_ = tCancelled
+
+	// IncludeDeferred=true includes tDeferred.
+	incDefRes, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, IncludeDeferred: true, Now: &nowMs})
+	if err != nil || len(incDefRes.Tasks) != 2 {
+		t.Fatalf("IncludeDeferred=true = (%d, %v), want 2", len(incDefRes.Tasks), err)
+	}
+
+	// Deferred=true returns only tDeferred.
+	defTrue := true
+	onlyDefRes, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, Deferred: &defTrue, Now: &nowMs})
+	if err != nil || len(onlyDefRes.Tasks) != 1 || onlyDefRes.Tasks[0].ID != tDeferred.ID {
+		t.Fatalf("Deferred=true = (%+v, %v), want [%s]", onlyDefRes.Tasks, err, tDeferred.ID)
+	}
+
+	// Timezone-aware due=today: UTC excludes dueNYToday; America/New_York includes it!
+	utcToday, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, Due: "today", TZ: "UTC", Now: &nowMs})
+	if err != nil || len(utcToday.Tasks) != 0 {
+		t.Fatalf("UTC due=today = (%d, %v), want 0", len(utcToday.Tasks), err)
+	}
+	nyToday, err := s.QueryTasks(ctx, store.TaskQuery{ProjectID: project.ID, Due: "today", TZ: "America/New_York", Now: &nowMs})
+	if err != nil || len(nyToday.Tasks) != 1 || nyToday.Tasks[0].ID != tOpen.ID {
+		t.Fatalf("America/New_York due=today = (%+v, %v), want [%s]", nyToday.Tasks, err, tOpen.ID)
+	}
+
+	// Invalid tz returns ErrInvalidQuery.
+	if _, err := s.QueryTasks(ctx, store.TaskQuery{TZ: "Mars/Olympus"}); !errors.Is(err, store.ErrInvalidQuery) {
+		t.Fatalf("expected ErrInvalidQuery for invalid tz, got %v", err)
 	}
 }
 

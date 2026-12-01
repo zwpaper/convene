@@ -180,3 +180,78 @@ func (s *Service) LookupExternalRef(ctx context.Context, provider, externalID, e
 	}
 	return ref, nil
 }
+
+// DeleteExternalRefInput defines fields for removing an external reference.
+type DeleteExternalRefInput struct {
+	EntityType string `json:"entity_type"`
+	EntityID   string `json:"entity_id"`
+	Provider   string `json:"provider"`
+	ExternalID string `json:"external_id"`
+}
+
+// DeleteExternalRef removes an external reference from a task or project.
+func (s *Service) DeleteExternalRef(ctx context.Context, caller identity.Caller, input DeleteExternalRefInput) error {
+	entityType := strings.TrimSpace(input.EntityType)
+	if entityType != "task" && entityType != "project" {
+		return validationErr("entity_type must be 'task' or 'project'")
+	}
+	entityRef := strings.TrimSpace(input.EntityID)
+	if entityRef == "" {
+		return validationErr("entity_id is required")
+	}
+	provider := strings.TrimSpace(input.Provider)
+	if provider == "" {
+		return validationErr("provider is required")
+	}
+	extID := strings.TrimSpace(input.ExternalID)
+	if extID == "" {
+		return validationErr("external_id is required")
+	}
+
+	now := time.Now().UnixMilli()
+	var notifyTaskID string
+
+	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		var canonicalID string
+		switch entityType {
+		case "task":
+			t, err := s.resolveTask(ctx, q, entityRef)
+			if err != nil {
+				return err
+			}
+			canonicalID = t.ID
+		case "project":
+			p, err := resolveProject(ctx, q, entityRef)
+			if err != nil {
+				return err
+			}
+			canonicalID = p.ID
+		}
+
+		n, err := q.DeleteExternalRef(ctx, sqlcgen.DeleteExternalRefParams{
+			EntityType: entityType,
+			EntityID:   canonicalID,
+			Provider:   provider,
+			ExternalID: extID,
+		})
+		if err != nil {
+			return err
+		}
+		if n > 0 && entityType == "task" {
+			notifyTaskID = canonicalID
+			return appendTaskEvent(ctx, q, canonicalID, caller.Actor.ID, "task.external_ref_deleted", "activity", map[string]any{
+				"provider":    provider,
+				"external_id": extID,
+			}, now)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if notifyTaskID != "" {
+		s.broker.Notify(notifyTaskID)
+	}
+	return nil
+}

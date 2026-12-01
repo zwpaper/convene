@@ -9,8 +9,7 @@ compatibility: Requires network access to a running `convened` server reachable 
 Convene is a Tailscale-authenticated task tracker. Every request authenticates as a
 **(Principal, Actor)** pair and every task mutation is guarded by optimistic concurrency.
 This skill is the day-to-day playbook; it is **HTTP-only** — drive the API directly with `curl`
-and JSON bodies (agents often run on nodes without the `convene` CLI). Load the focused spec you
-need from [`references/INDEX.md`](references/INDEX.md) rather than reading everything.
+and JSON bodies. Load the focused spec you need from [`references/INDEX.md`](references/INDEX.md).
 
 ## Session checklist
 
@@ -43,23 +42,30 @@ need from [`references/INDEX.md`](references/INDEX.md) rather than reading every
 
 ## Recipes
 
-All recipes assume `$CONVENE_URL` and `$CONVENE_ACTOR` are set. The `X-Actor-Profile` header is
-required on every call; it is repeated below for copy-paste safety.
+All recipes assume `$CONVENE_URL`/`$CONVENE_ACTOR` are set; `X-Actor-Profile` is repeated on every call.
 
 ### Discover tasks
 
 `POST /api/v1/tasks/query` is the list/search endpoint (JSON body, not query string). Filter by
-project (UUID or key), status, priority, tags, assignee, due window, blocked state, or free text.
+project (UUID or key), status, priority, tags, assignee, due window, blocked/ready/deferred state,
+parent (`parent_task_id` or `top_level_only`), or free text.
+
+**Default visibility.** A query hides `done`/`cancelled` tasks (pass `"include_closed":true`, or an
+explicit `"statuses":[…]`, to include them) **and** hides future-deferred tasks whose `start_at` is
+after now (pass `"include_deferred":true`, or `"deferred":true|false` to control it). Soft-deleted
+tasks stay hidden unless `"include_deleted":true`. `"tz":"Europe/Berlin"` sets the IANA timezone
+for the `due: today|week|month|overdue` windows (storage stays UTC epoch-ms).
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
   -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
-  -d '{"project_id":"CONV","statuses":["todo","in_progress"],"assignee_me":true,"sort":"priority:desc","limit":50}'
+  -d '{"project_id":"CONV","statuses":["todo","in_progress"],"assignee_me":true,"ready":true,"tz":"Europe/Berlin","include":["subtasks"],"sort":"priority:desc","limit":50}'
 ```
 
-Response: `{"tasks":[…],"next_cursor":"…","has_more":false}`. Follow `next_cursor` by echoing it
-back as `"cursor"` with the same `sort` to page. `assignee_me:true` resolves to your actor. An
-unknown `project_id` returns `404 not_found` (not an empty list).
+Response: `{"tasks":[…],"next_cursor":"…","has_more":false}`. Each task is enriched with inline
+`created_by_actor`/`updated_by_actor`/`assignee_actor` summaries and a `last_event_id`. Follow
+`next_cursor` by echoing it back as `"cursor"` with the same `sort` to page. `assignee_me:true`
+resolves to your actor. An unknown `project_id` returns `404 not_found` (not an empty list).
 
 ### Create a task
 
@@ -79,14 +85,15 @@ Reusing the same key with an identical body replays the original response and se
 ### Get a task and capture its version
 
 `GET /api/v1/tasks/{ref}`, where `{ref}` is a UUID, `TASK-<n>`, or `#<n>` (case-insensitive).
-Capture the `ETag` — you need it for the next mutation.
+Capture the `ETag` — you need it for the next mutation — and the `last_event_id` — use it as the
+`after` cursor for `/wait` and `/events/query` with no extra round-trip.
 
 ```bash
 curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" -H "X-Actor-Profile: $CONVENE_ACTOR"
-# ETag: "v3"
+# ETag: "v3"  (body also carries "last_event_id": 42)
 ```
 
-Add `?include=labels,dependencies,external_refs` to inline related collections. Send
+Add `?include=labels,dependencies,external_refs,subtasks` to inline related collections. Send
 `If-None-Match: "v3"` to get `304 Not Modified` when nothing changed.
 
 ### Mutate with mandatory `If-Match`
@@ -95,7 +102,7 @@ Every task mutation requires `If-Match: "v<version>"` from the latest response. 
 mutation returns the updated task plus a **new** `ETag`.
 
 ```bash
-# PATCH — change fields (title, description, status, priority, assignee_id, due_at, start_at, position)
+# PATCH — change fields (parent_task_id, title, description, status, priority, assignee_id, due_at, start_at, position)
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1" \
   -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
   -H 'If-Match: "v3"' -d '{"status":"in_progress"}'
@@ -123,7 +130,8 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/move" \
 ### Comment
 
 `POST /api/v1/tasks/{ref}/comments` appends a `comment.created` event. No `If-Match` needed;
-`Idempotency-Key` is supported.
+`Idempotency-Key` is supported. Pass `"parent_event_id":<id>` to thread a reply onto an existing
+comment.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
@@ -132,11 +140,23 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
   -d '{"body":"Started work; blocked on review."}'
 ```
 
+Edit or delete a comment by its event `id` (`PATCH`/`DELETE …/comments/{event_id}`; no `If-Match`).
+Editing stamps `edited_at`; deleting soft-deletes the event, redacts its body, and leaves a
+`comment.deleted` activity marker in the timeline.
+
+```bash
+curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
+  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -d '{"body":"Updated note."}'
+curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
+  -H "X-Actor-Profile: $CONVENE_ACTOR"
+```
+
 ### Read the timeline
 
-`POST /api/v1/tasks/{ref}/events/query` returns ordered events. Pass the highest `id` you have
-seen as `after`; optionally filter by `category` (`comment`, `activity`, `system`) and cap with
-`limit` (default 50, max 200).
+`POST /api/v1/tasks/{ref}/events/query` returns ordered events, each with an inline `actor` summary
+and `parent_event_id`/`edited_at`/`deleted_at`. Pass the highest `id` you have seen as `after`;
+filter by `category` (`comment`/`activity`/`system`) and cap with `limit` (default 50, max 200).
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/events/query" \
@@ -159,20 +179,37 @@ Result: `{"reason":"event","events":[…]}` or `{"reason":"timeout","events":[]}
 defaults to 30s when omitted, is capped at 60s, and `timeout_ms: 0` returns immediately
 (non-blocking poll-once).
 
+**`503 shutting_down` is transient.** When `convened` shuts down it cancels in-flight `/wait` calls,
+which surface as `503` with `code: "shutting_down"` and a `Retry-After: 2` header — or as a bare
+transport disconnect/EOF. Treat both the same: **not** a timeout and **not** a permanent failure.
+Re-issue `/wait` from your last seen `after` event ID (the task's `last_event_id`) with bounded
+backoff; no events are lost.
+
+### Subtasks, bulk & lifecycle
+
+- **Subtasks** — set `parent_task_id` on create/PATCH (a task ref; `null` detaches), filter with
+  `parent_task_id`/`top_level_only`, and inline children with `include=subtasks` (a cycle ⇒
+  `422 hierarchy_cycle`).
+- **Bulk** — `POST /api/v1/tasks/bulk/{create,patch,complete}` each take up to 100 items and return
+  `{"results":[{index, ok, status, task?, error?}]}`; one failure never aborts the rest.
+- **Lifecycle** — restore a soft-deleted task with `POST /tasks/{ref}/restore` (`If-Match`);
+  `DELETE /projects/{id}`; `PATCH`/`DELETE /labels/{id}`; `POST /external-refs/query` and
+  `DELETE /external-refs`.
+
 ## Gotchas
 
 - **`If-Match` is mandatory on mutations.** Missing it returns `428 Precondition Required`; the
   header must be `"v<version>"` (an unquoted or malformed value is a `400`). Mutating endpoints:
-  `PATCH /tasks/{ref}`, `DELETE /tasks/{ref}`, `/complete`, `/reopen`, `/assign`, `/unassign`,
-  `/move`.
+  `PATCH /tasks/{ref}`, `DELETE /tasks/{ref}`, `/restore`, `/complete`, `/reopen`, `/assign`,
+  `/unassign`, `/move`.
 - **On `412`, reconcile from the error body.** A stale `If-Match` returns `412` with a
   `current` field containing the full latest task. Read `current.version`, merge your intended
   change, and retry **exactly once** with `If-Match: "v<current.version>"`. Do not blind-retry the
   same version.
-- **`Idempotency-Key` is supported on `POST /tasks`, `/comments`, `/labels`, and `/dependencies`.**
-  Same actor + same key + identical request replays the original response
-  (`Idempotency-Replayed: true`); the same key with a different body is `422`. Re-adding an
-  already-attached label or an existing dependency is a no-op that emits **no duplicate event**.
+- **`Idempotency-Key` is supported on `POST /tasks`, `/tasks/bulk/create`, `/comments`, `/labels`,
+  and `/dependencies`.** Same actor + key + identical request replays the original response
+  (`Idempotency-Replayed: true`); a different body is `422`. Re-adding an attached label or an
+  existing dependency is a no-op with **no duplicate event**.
 - **`blocked` is derived, not a status.** A task is *blocked* when it depends on another task that
   is not `done`/`cancelled`. You see it as the read-only boolean `is_blocked` and can filter with
   `"blocked":true|false`; you never set it.
@@ -189,10 +226,9 @@ defaults to 30s when omitted, is capped at 60s, and `timeout_ms: 0` returns imme
 - **`/wait` timeouts are not errors.** A timeout returns `200 {"reason":"timeout","events":[]}`. Do
   **not** tight-loop retry — re-issue `/wait` with the same `after` and a sensible timeout, or
   fall back to `/events/query` for a bounded poll.
-- **A `/wait` disconnect is transient.** On `SIGTERM`/shutdown `convened` immediately cancels
-  active `/wait` requests, so a call can fail with a connection reset, EOF, or `503`. Treat that as
-  transient — **not** a timeout and **not** a permanent failure. Retry from your last seen `after`
-  event ID with bounded backoff; no events are lost. Never tight-loop.
+- **A `/wait` disconnect or `503 shutting_down` is transient.** On shutdown `convened` cancels
+  active `/wait` calls, yielding `503 code:"shutting_down"` (`Retry-After: 2`), a connection reset,
+  or `EOF`. Retry from your last seen `after` with bounded backoff; never tight-loop — no events lost.
 
 ## Validation loop
 
@@ -208,7 +244,6 @@ After every write, close the loop before moving on:
 
 ## Reference
 
-- **[`references/INDEX.md`](references/INDEX.md)** — routing table to the focused specs:
-  `conventions.md` (identity headers, task refs, OCC, idempotency, error codes), `identity.md`,
-  `projects-labels.md`, `tasks.md`, `events-wait.md`, and `external-refs.md`. Load only what the
-  task needs.
+Load only the focused spec you need from **[`references/INDEX.md`](references/INDEX.md)**: identity
+headers/task refs/OCC/idempotency/errors (`conventions.md`), plus `identity.md`,
+`projects-labels.md`, `tasks.md`, `events-wait.md`, and `external-refs.md`.

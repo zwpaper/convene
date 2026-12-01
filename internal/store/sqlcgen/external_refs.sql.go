@@ -22,7 +22,7 @@ func (q *Queries) DeleteExpiredIdempotencyKeys(ctx context.Context, createdAt in
 	return result.RowsAffected()
 }
 
-const deleteExternalRef = `-- name: DeleteExternalRef :exec
+const deleteExternalRef = `-- name: DeleteExternalRef :execrows
 DELETE FROM external_refs
 WHERE entity_type = ? AND entity_id = ? AND provider = ? AND external_id = ?
 `
@@ -34,14 +34,17 @@ type DeleteExternalRefParams struct {
 	ExternalID string `json:"external_id"`
 }
 
-func (q *Queries) DeleteExternalRef(ctx context.Context, arg DeleteExternalRefParams) error {
-	_, err := q.db.ExecContext(ctx, deleteExternalRef,
+func (q *Queries) DeleteExternalRef(ctx context.Context, arg DeleteExternalRefParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExternalRef,
 		arg.EntityType,
 		arg.EntityID,
 		arg.Provider,
 		arg.ExternalID,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const getExternalRefByProviderID = `-- name: GetExternalRefByProviderID :one

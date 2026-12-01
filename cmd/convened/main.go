@@ -121,7 +121,10 @@ func runServer(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.Open(ctx, dbPath)
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+
+	st, err := store.Open(context.Background(), dbPath)
 	if err != nil {
 		slog.Error("open store failed", "db", dbPath, "error", err)
 		return 1
@@ -145,13 +148,13 @@ func runServer(args []string) int {
 	}
 
 	brk := broker.New()
-	svc := service.New(st, brk)
+	svc := service.NewWithShutdown(st, brk, ctx.Done())
 	api := httpapi.NewServer(st, svc, identity.Config{
 		Tailscale:     true,
 		TailscaleHost: tailscaleHost,
 	})
 
-	httpSrv := newHTTPServer(ctx, listenAddr, api)
+	httpSrv := newHTTPServer(connCtx, listenAddr, api)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -182,6 +185,7 @@ func runServer(args []string) int {
 			slog.Error("graceful shutdown error", "error", err)
 			exitCode = 1
 		}
+		connCancel()
 	}
 
 	stop()
