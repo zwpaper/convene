@@ -1,0 +1,150 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/zwpaper/convene/internal/broker"
+	"github.com/zwpaper/convene/internal/client"
+	"github.com/zwpaper/convene/internal/httpapi"
+	"github.com/zwpaper/convene/internal/identity"
+	"github.com/zwpaper/convene/internal/service"
+	"github.com/zwpaper/convene/internal/store"
+)
+
+func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "client.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("store.Migrate: %v", err)
+	}
+
+	brk := broker.New()
+	svc := service.New(st, brk)
+	api := httpapi.NewServer(st, svc, identity.Config{Tailscale: true})
+	ts := httptest.NewServer(api)
+	t.Cleanup(func() {
+		ts.Close()
+		_ = st.Close()
+	})
+	return ts
+}
+
+func TestClientDebugRequestAutoIfMatchAndWaitExitCode(t *testing.T) {
+	ts := newTestServer(t)
+	ctx := context.Background()
+
+	var debugBuf bytes.Buffer
+	c := client.New(client.Config{
+		BaseURL:        ts.URL,
+		Profile:        "coder-1",
+		TailscaleLogin: "alice@example.com",
+		TailscaleName:  "Alice",
+		DebugRequest:   true,
+		DebugWriter:    &debugBuf,
+	})
+
+	hz, _, err := c.Health(ctx)
+	if err != nil || hz.Status != "ok" {
+		t.Fatalf("Health = (%+v, %v)", hz, err)
+	}
+
+	me, _, err := c.Me(ctx)
+	if err != nil || me.Actor.Handle != "alice/coder-1" {
+		t.Fatalf("Me = (%+v, %v)", me, err)
+	}
+
+	proj, _, err := c.CreateProject(ctx, client.CreateProjectInput{
+		Key:  "CLI",
+		Name: "CLI Project",
+	})
+	if err != nil || proj.Key != "CLI" {
+		t.Fatalf("CreateProject = (%+v, %v)", proj, err)
+	}
+
+	// Verify DebugRequest output printed method, URL, headers, and indented JSON body.
+	dbg := debugBuf.String()
+	if !strings.Contains(dbg, "> POST "+ts.URL+"/api/v1/projects") ||
+		!strings.Contains(dbg, "> X-Actor-Profile: coder-1") ||
+		!strings.Contains(dbg, "> Tailscale-User-Login: alice@example.com") ||
+		!strings.Contains(dbg, `"key": "CLI"`) {
+		t.Fatalf("unexpected debug request output:\n%s", dbg)
+	}
+
+	// Create task with idempotency key and verify raw JSON response.
+	task, rawTask, err := c.CreateTask(ctx, client.CreateTaskInput{
+		ProjectID: "CLI",
+		Title:     "Test auto If-Match",
+	}, "cli-idem-1")
+	if err != nil || task.ReadableID != "TASK-1" {
+		t.Fatalf("CreateTask = (%+v, %v)", task, err)
+	}
+	if !json.Valid(rawTask.Body) || rawTask.ETag != `"v1"` {
+		t.Fatalf("unexpected raw task response: etag=%q body=%s", rawTask.ETag, string(rawTask.Body))
+	}
+
+	// Auto If-Match: PatchTask with empty ifMatch fetches GET ETag and updates to v2!
+	debugBuf.Reset()
+	patched, _, err := c.PatchTask(ctx, "TASK-1", "", map[string]any{
+		"status": "in_progress",
+	})
+	if err != nil {
+		t.Fatalf("PatchTask auto If-Match: %v", err)
+	}
+	if patched.Version != 2 || patched.Status != "in_progress" {
+		t.Fatalf("unexpected patched task: %+v", patched)
+	}
+	if !strings.Contains(debugBuf.String(), "> GET "+ts.URL+"/api/v1/tasks/TASK-1") ||
+		!strings.Contains(debugBuf.String(), `> If-Match: "v1"`) {
+		t.Fatalf("expected auto GET + If-Match in debug log:\n%s", debugBuf.String())
+	}
+
+	// CompleteTask with auto If-Match advances v2 -> v3.
+	completed, _, err := c.CompleteTask(ctx, "TASK-1", "")
+	if err != nil || completed.Version != 3 || completed.Status != "done" {
+		t.Fatalf("CompleteTask = (%+v, %v)", completed, err)
+	}
+
+	// Stale explicit If-Match -> 412 conflict error.
+	_, _, err = c.ReopenTask(ctx, "TASK-1", "v1", "todo")
+	if !client.IsConflictError(err) {
+		t.Fatalf("expected 412 conflict error, got %v", err)
+	}
+
+	// ReopenTask with normalized "3" -> v4.
+	reopened, _, err := c.ReopenTask(ctx, "TASK-1", "3", "todo")
+	if err != nil || reopened.Version != 4 || reopened.Status != "todo" {
+		t.Fatalf("ReopenTask = (%+v, %v)", reopened, err)
+	}
+
+	// WaitTaskEvents: hit (after=0, timeout_ms=0) -> exit code 0.
+	zero := int64(0)
+	waitHit, _, err := c.WaitTaskEvents(ctx, "TASK-1", 0, &zero)
+	if code := client.WaitExitCode(waitHit, err); code != 0 || waitHit.Reason != "event" {
+		t.Fatalf("Wait hit = (code=%d, res=%+v, err=%v)", code, waitHit, err)
+	}
+
+	// WaitTaskEvents: miss (after=lastEventID, timeout_ms=0) -> exit code 2.
+	lastID := waitHit.Events[len(waitHit.Events)-1].ID
+	waitMiss, _, err := c.WaitTaskEvents(ctx, "TASK-1", lastID, &zero)
+	if code := client.WaitExitCode(waitMiss, err); code != 2 || waitMiss.Reason != "timeout" {
+		t.Fatalf("Wait miss = (code=%d, res=%+v, err=%v)", code, waitMiss, err)
+	}
+
+	// WaitTaskEvents: error -> exit code 1.
+	_, _, errWaitErr := c.WaitTaskEvents(ctx, "TASK-999", 0, &zero)
+	if code := client.WaitExitCode(client.WaitResult{}, errWaitErr); code != 1 {
+		t.Fatalf("Wait error exit code = %d, want 1", code)
+	}
+}

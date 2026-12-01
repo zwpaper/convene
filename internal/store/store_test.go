@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -533,11 +534,12 @@ func TestDependencyCycleDetectionAndBlockedFilter(t *testing.T) {
 
 	// Self-dependency also rejected by DB CHECK constraint.
 	err = s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
-		return q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+		_, txErr := q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
 			TaskID:          taskA.ID,
 			DependsOnTaskID: taskA.ID,
 			CreatedAt:       now,
 		})
+		return txErr
 	})
 	if err == nil {
 		t.Fatal("expected CHECK(task_id <> depends_on_task_id) error")
@@ -552,7 +554,7 @@ func TestDependencyCycleDetectionAndBlockedFilter(t *testing.T) {
 		if txErr != nil || hasCycle {
 			t.Fatalf("unexpected cycle A->B: hasCycle=%v err=%v", hasCycle, txErr)
 		}
-		if txErr = q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+		if _, txErr = q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
 			TaskID:          taskA.ID,
 			DependsOnTaskID: taskB.ID,
 			CreatedAt:       now,
@@ -567,11 +569,12 @@ func TestDependencyCycleDetectionAndBlockedFilter(t *testing.T) {
 		if txErr != nil || hasCycle {
 			t.Fatalf("unexpected cycle B->C: hasCycle=%v err=%v", hasCycle, txErr)
 		}
-		return q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+		_, txErr = q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
 			TaskID:          taskB.ID,
 			DependsOnTaskID: taskC.ID,
 			CreatedAt:       now,
 		})
+		return txErr
 	})
 	if err != nil {
 		t.Fatalf("add dependencies: %v", err)
@@ -724,13 +727,14 @@ func TestFTS5SearchAndDynamicQueryTasks(t *testing.T) {
 		if txErr != nil {
 			return txErr
 		}
-		if txErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t1.ID, LabelID: l1.ID}); txErr != nil {
+		if _, txErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t1.ID, LabelID: l1.ID}); txErr != nil {
 			return txErr
 		}
-		if txErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t1.ID, LabelID: l2.ID}); txErr != nil {
+		if _, txErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t1.ID, LabelID: l2.ID}); txErr != nil {
 			return txErr
 		}
-		return q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t2.ID, LabelID: l2.ID})
+		_, txErr = q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{TaskID: t2.ID, LabelID: l2.ID})
+		return txErr
 	})
 	if err != nil {
 		t.Fatalf("attach labels: %v", err)
@@ -1019,5 +1023,127 @@ func TestEventsTimelineAndExternalRefsAndIdempotency(t *testing.T) {
 	})
 	if err != nil || idem.ResponseStatus != 201 || idem.RequestHash != "sha256:abc" {
 		t.Fatalf("GetIdempotencyKey: got (%+v, %v)", idem, err)
+	}
+}
+
+func TestPingPruneIdempotencyAndBackupTo(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	_, actor, project := seedActorAndProject(t, s)
+	now := time.Now().UnixMilli()
+
+	// Verify idx_idempotency_keys_created_at exists from migration 00002.
+	var idxName string
+	if err := s.ReadDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name='idx_idempotency_keys_created_at'`).Scan(&idxName); err != nil {
+		t.Fatalf("expected idx_idempotency_keys_created_at index: %v", err)
+	}
+
+	if err := s.Ping(ctx); err != nil {
+		t.Fatalf("Ping(): %v", err)
+	}
+
+	task := createTaskHelper(t, s, project.ID, actor.ID, "Backup target", "", "todo", 1, nil, nil, 1000, now)
+
+	// Insert an old event (must NEVER be pruned) and old + fresh idempotency keys.
+	err := s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		if _, err := q.AppendEvent(ctx, sqlcgen.AppendEventParams{
+			Type:       "task.created",
+			EntityType: "task",
+			EntityID:   task.ID,
+			TaskID:     &task.ID,
+			ActorID:    actor.ID,
+			Category:   "activity",
+			Payload:    `{}`,
+			CreatedAt:  now - 100000,
+		}); err != nil {
+			return err
+		}
+		if _, err := q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+			ActorID:        actor.ID,
+			Key:            "old-key",
+			Method:         "POST",
+			Path:           "/api/v1/tasks",
+			RequestHash:    "h1",
+			ResponseStatus: 201,
+			ResponseBody:   `{}`,
+			CreatedAt:      now - 5000,
+		}); err != nil {
+			return err
+		}
+		_, err := q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+			ActorID:        actor.ID,
+			Key:            "fresh-key",
+			Method:         "POST",
+			Path:           "/api/v1/tasks",
+			RequestHash:    "h2",
+			ResponseStatus: 201,
+			ResponseBody:   `{}`,
+			CreatedAt:      now,
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed prune data: %v", err)
+	}
+
+	pruned, err := s.PruneIdempotencyKeys(ctx, now-1000)
+	if err != nil {
+		t.Fatalf("PruneIdempotencyKeys: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("pruned = %d, want 1", pruned)
+	}
+
+	if _, err := s.ReadQueries().GetIdempotencyKey(ctx, sqlcgen.GetIdempotencyKeyParams{
+		ActorID: actor.ID,
+		Key:     "old-key",
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected old-key deleted, got err=%v", err)
+	}
+	if _, err := s.ReadQueries().GetIdempotencyKey(ctx, sqlcgen.GetIdempotencyKeyParams{
+		ActorID: actor.ID,
+		Key:     "fresh-key",
+	}); err != nil {
+		t.Fatalf("expected fresh-key retained, got err=%v", err)
+	}
+
+	events, err := s.ReadQueries().ListTaskEvents(ctx, sqlcgen.ListTaskEventsParams{
+		TaskID:     task.ID,
+		AfterID:    0,
+		LimitCount: 10,
+	})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected events never pruned, got len=%d err=%v", len(events), err)
+	}
+
+	// BackupTo validations.
+	if err := s.BackupTo(ctx, ""); err == nil {
+		t.Fatal("expected BackupTo empty path error")
+	}
+	dirPath := t.TempDir()
+	if err := s.BackupTo(ctx, dirPath); err == nil {
+		t.Fatal("expected BackupTo directory error")
+	}
+	nonEmpty := filepath.Join(dirPath, "existing.db")
+	if err := os.WriteFile(nonEmpty, []byte("existing"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := s.BackupTo(ctx, nonEmpty); err == nil {
+		t.Fatal("expected BackupTo existing non-empty file error")
+	}
+
+	// Valid BackupTo produces readable SQLite DB with same data.
+	backupPath := filepath.Join(dirPath, "backup.db")
+	if err := s.BackupTo(ctx, backupPath); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+	backupStore, err := store.Open(ctx, backupPath)
+	if err != nil {
+		t.Fatalf("Open backup: %v", err)
+	}
+	defer backupStore.Close()
+	gotTask, err := backupStore.ReadQueries().GetTaskByID(ctx, task.ID)
+	if err != nil || gotTask.Title != "Backup target" {
+		t.Fatalf("backup task mismatch: got=%+v err=%v", gotTask, err)
 	}
 }

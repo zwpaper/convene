@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/zwpaper/convene/internal/identity"
 	"github.com/zwpaper/convene/internal/store"
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
@@ -138,6 +136,24 @@ type WaitResult struct {
 type DependenciesView struct {
 	Dependencies []TaskView `json:"dependencies"`
 	Dependents   []TaskView `json:"dependents"`
+}
+
+// AddTaskLabelsResult holds the updated task labels or replayed idempotency payload.
+type AddTaskLabelsResult struct {
+	Labels   []sqlcgen.Label
+	Replayed *IdempotencyReplay
+}
+
+// AddDependencyResult holds the updated dependencies view or replayed idempotency payload.
+type AddDependencyResult struct {
+	Dependencies DependenciesView
+	Replayed     *IdempotencyReplay
+}
+
+// AddCommentResult holds the created comment event or replayed idempotency payload.
+type AddCommentResult struct {
+	Event    sqlcgen.Event
+	Replayed *IdempotencyReplay
 }
 
 // CreateTask creates a new task, emits task.created, and optionally records idempotency.
@@ -307,7 +323,7 @@ func (s *Service) CreateTask(ctx context.Context, caller identity.Caller, input 
 			if lErr != nil {
 				return lErr
 			}
-			if aErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{
+			if _, aErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{
 				TaskID:  task.ID,
 				LabelID: lbl.ID,
 			}); aErr != nil {
@@ -441,11 +457,11 @@ func (s *Service) QueryTasks(ctx context.Context, caller identity.Caller, input 
 	}
 
 	if q.ProjectID != "" {
-		if _, err := uuid.Parse(q.ProjectID); err != nil {
-			if proj, pErr := s.store.ReadQueries().GetProjectByKey(ctx, q.ProjectID); pErr == nil {
-				q.ProjectID = proj.ID
-			}
+		proj, err := resolveProject(ctx, s.store.ReadQueries(), q.ProjectID)
+		if err != nil {
+			return TaskQueryResult{}, err
 		}
+		q.ProjectID = proj.ID
 	}
 
 	res, err := s.store.QueryTasks(ctx, q)
@@ -485,6 +501,7 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 	now := time.Now().UnixMilli()
 	var updated sqlcgen.Task
 	var blocked bool
+	var unblockedIDs []string
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -618,6 +635,13 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			}
 		}
 
+		if isNonTerminalStatus(task.Status) && isTerminalStatus(status) {
+			unblockedIDs, err = notifyUnblockedDependents(ctx, q, updated, caller.Actor.ID, now)
+			if err != nil {
+				return err
+			}
+		}
+
 		blocked, err = q.IsTaskBlocked(ctx, updated.ID)
 		return err
 	})
@@ -626,6 +650,9 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 	}
 
 	s.broker.Notify(updated.ID)
+	for _, uid := range unblockedIDs {
+		s.broker.Notify(uid)
+	}
 	return taskToView(updated, blocked), nil
 }
 
@@ -685,6 +712,7 @@ func (s *Service) MoveTask(ctx context.Context, caller identity.Caller, ref stri
 	now := time.Now().UnixMilli()
 	var updated sqlcgen.Task
 	var blocked bool
+	var unblockedIDs []string
 
 	err := s.store.WithWriteTxConn(ctx, func(conn *sql.Conn, q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -805,6 +833,13 @@ func (s *Service) MoveTask(ctx context.Context, caller identity.Caller, ref stri
 			return err
 		}
 
+		if isNonTerminalStatus(task.Status) && isTerminalStatus(targetStatus) {
+			unblockedIDs, err = notifyUnblockedDependents(ctx, q, updated, caller.Actor.ID, now)
+			if err != nil {
+				return err
+			}
+		}
+
 		blocked, err = q.IsTaskBlocked(ctx, updated.ID)
 		return err
 	})
@@ -813,6 +848,9 @@ func (s *Service) MoveTask(ctx context.Context, caller identity.Caller, ref stri
 	}
 
 	s.broker.Notify(updated.ID)
+	for _, uid := range unblockedIDs {
+		s.broker.Notify(uid)
+	}
 	return taskToView(updated, blocked), nil
 }
 
@@ -915,6 +953,7 @@ func (s *Service) DeleteTask(ctx context.Context, caller identity.Caller, ref st
 	now := time.Now().UnixMilli()
 	var deleted sqlcgen.Task
 	var blocked bool
+	var unblockedIDs []string
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -950,6 +989,13 @@ func (s *Service) DeleteTask(ctx context.Context, caller identity.Caller, ref st
 			return err
 		}
 
+		if isNonTerminalStatus(task.Status) {
+			unblockedIDs, err = notifyUnblockedDependents(ctx, q, deleted, caller.Actor.ID, now)
+			if err != nil {
+				return err
+			}
+		}
+
 		blocked, err = q.IsTaskBlocked(ctx, deleted.ID)
 		return err
 	})
@@ -958,6 +1004,9 @@ func (s *Service) DeleteTask(ctx context.Context, caller identity.Caller, ref st
 	}
 
 	s.broker.Notify(deleted.ID)
+	for _, uid := range unblockedIDs {
+		s.broker.Notify(uid)
+	}
 	return taskToView(deleted, blocked), nil
 }
 
@@ -997,24 +1046,41 @@ func (s *Service) ListLabels(ctx context.Context) ([]sqlcgen.Label, error) {
 }
 
 // AddTaskLabels ensures labels exist and attaches them to the task.
-func (s *Service) AddTaskLabels(ctx context.Context, caller identity.Caller, ref string, labels []string) ([]sqlcgen.Label, error) {
+func (s *Service) AddTaskLabels(ctx context.Context, caller identity.Caller, ref string, labels []string, idem *IdempotencyInput) (AddTaskLabelsResult, error) {
+	if replay, err := s.checkIdempotencyRead(ctx, caller.Actor.ID, idem); err != nil {
+		return AddTaskLabelsResult{}, err
+	} else if replay != nil {
+		return AddTaskLabelsResult{Replayed: replay}, nil
+	}
+
 	if len(labels) == 0 {
-		return nil, validationErr("at least one label is required")
+		return AddTaskLabelsResult{}, validationErr("at least one label is required")
 	}
 	cleaned := make([]string, 0, len(labels))
 	for _, raw := range labels {
 		name := strings.TrimSpace(raw)
 		if name == "" {
-			return nil, validationErr("label name must not be empty")
+			return AddTaskLabelsResult{}, validationErr("label name must not be empty")
 		}
 		cleaned = append(cleaned, name)
 	}
 
 	now := time.Now().UnixMilli()
-	var taskID string
-	var result []sqlcgen.Label
+	var (
+		taskID      string
+		result      []sqlcgen.Label
+		addedLabels []string
+		replayed    *IdempotencyReplay
+	)
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		if replay, err := checkIdempotencyTx(ctx, q, caller.Actor.ID, idem); err != nil {
+			return err
+		} else if replay != nil {
+			replayed = replay
+			return nil
+		}
+
 		task, err := s.resolveTask(ctx, q, ref)
 		if err != nil {
 			return err
@@ -1034,29 +1100,46 @@ func (s *Service) AddTaskLabels(ctx context.Context, caller identity.Caller, ref
 			if lErr != nil {
 				return lErr
 			}
-			if aErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{
+			n, aErr := q.AttachTaskLabel(ctx, sqlcgen.AttachTaskLabelParams{
 				TaskID:  task.ID,
 				LabelID: lbl.ID,
-			}); aErr != nil {
+			})
+			if aErr != nil {
 				return aErr
+			}
+			if n > 0 {
+				addedLabels = append(addedLabels, lbl.Name)
 			}
 		}
 
-		if err := appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.labels_added", "activity", map[string]any{
-			"labels": cleaned,
-		}, now); err != nil {
-			return err
+		if len(addedLabels) > 0 {
+			if err := appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.labels_added", "activity", map[string]any{
+				"labels": addedLabels,
+			}, now); err != nil {
+				return err
+			}
 		}
 
 		result, err = q.ListTaskLabels(ctx, task.ID)
-		return err
+		if err != nil {
+			return err
+		}
+
+		return saveIdempotencyTx(ctx, q, caller.Actor.ID, idem, http.StatusOK, map[string]any{
+			"labels": result,
+		}, now)
 	})
 	if err != nil {
-		return nil, err
+		return AddTaskLabelsResult{}, err
+	}
+	if replayed != nil {
+		return AddTaskLabelsResult{Replayed: replayed}, nil
 	}
 
-	s.broker.Notify(taskID)
-	return result, nil
+	if len(addedLabels) > 0 {
+		s.broker.Notify(taskID)
+	}
+	return AddTaskLabelsResult{Labels: result}, nil
 }
 
 // RemoveTaskLabel detaches a label from a task.
@@ -1104,11 +1187,29 @@ func (s *Service) RemoveTaskLabel(ctx context.Context, caller identity.Caller, r
 }
 
 // AddDependency adds a blocking dependency (task depends on dependsOnRef) after checking for cycles.
-func (s *Service) AddDependency(ctx context.Context, caller identity.Caller, ref string, dependsOnRef string) error {
+func (s *Service) AddDependency(ctx context.Context, caller identity.Caller, ref string, dependsOnRef string, idem *IdempotencyInput) (AddDependencyResult, error) {
+	if replay, err := s.checkIdempotencyRead(ctx, caller.Actor.ID, idem); err != nil {
+		return AddDependencyResult{}, err
+	} else if replay != nil {
+		return AddDependencyResult{Replayed: replay}, nil
+	}
+
 	now := time.Now().UnixMilli()
-	var taskID string
+	var (
+		taskID   string
+		added    bool
+		depsView DependenciesView
+		replayed *IdempotencyReplay
+	)
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		if replay, err := checkIdempotencyTx(ctx, q, caller.Actor.ID, idem); err != nil {
+			return err
+		} else if replay != nil {
+			replayed = replay
+			return nil
+		}
+
 		task, err := s.resolveTask(ctx, q, ref)
 		if err != nil {
 			return err
@@ -1130,31 +1231,49 @@ func (s *Service) AddDependency(ctx context.Context, caller identity.Caller, ref
 			return ErrDependencyCycle
 		}
 
-		if err := q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+		n, err := q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
 			TaskID:          task.ID,
 			DependsOnTaskID: dep.ID,
 			CreatedAt:       now,
-		}); err != nil {
+		})
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			added = true
+			if err := appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.dependency_added", "activity", map[string]any{
+				"depends_on_task_id": dep.ID,
+				"depends_on_number":  dep.Number,
+			}, now); err != nil {
+				return err
+			}
+		}
+
+		depsView, err = buildDependenciesView(ctx, q, task.ID)
+		if err != nil {
 			return err
 		}
 
-		return appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.dependency_added", "activity", map[string]any{
-			"depends_on_task_id": dep.ID,
-			"depends_on_number":  dep.Number,
-		}, now)
+		return saveIdempotencyTx(ctx, q, caller.Actor.ID, idem, http.StatusCreated, depsView, now)
 	})
 	if err != nil {
-		return err
+		return AddDependencyResult{}, err
+	}
+	if replayed != nil {
+		return AddDependencyResult{Replayed: replayed}, nil
 	}
 
-	s.broker.Notify(taskID)
-	return nil
+	if added {
+		s.broker.Notify(taskID)
+	}
+	return AddDependencyResult{Dependencies: depsView}, nil
 }
 
 // RemoveDependency removes a dependency edge between two tasks.
 func (s *Service) RemoveDependency(ctx context.Context, caller identity.Caller, ref string, dependsOnRef string) error {
 	now := time.Now().UnixMilli()
 	var taskID string
+	var removed bool
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -1167,23 +1286,47 @@ func (s *Service) RemoveDependency(ctx context.Context, caller identity.Caller, 
 		}
 		taskID = task.ID
 
-		if err := q.RemoveTaskDependency(ctx, sqlcgen.RemoveTaskDependencyParams{
+		n, err := q.RemoveTaskDependency(ctx, sqlcgen.RemoveTaskDependencyParams{
 			TaskID:          task.ID,
 			DependsOnTaskID: dep.ID,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		if n > 0 {
+			removed = true
+			if err := appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.dependency_removed", "activity", map[string]any{
+				"depends_on_task_id": dep.ID,
+				"depends_on_number":  dep.Number,
+			}, now); err != nil {
+				return err
+			}
 
-		return appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.dependency_removed", "activity", map[string]any{
-			"depends_on_task_id": dep.ID,
-			"depends_on_number":  dep.Number,
-		}, now)
+			if dep.DeletedAt == nil && isNonTerminalStatus(dep.Status) &&
+				task.DeletedAt == nil && isNonTerminalStatus(task.Status) {
+				blocked, err := q.IsTaskBlocked(ctx, task.ID)
+				if err != nil {
+					return err
+				}
+				if !blocked {
+					if err := appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.unblocked", "activity", map[string]any{
+						"unblocked_by_task_id": dep.ID,
+						"unblocked_by_number":  dep.Number,
+					}, now); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	s.broker.Notify(taskID)
+	if removed {
+		s.broker.Notify(taskID)
+	}
 	return nil
 }
 
@@ -1194,12 +1337,15 @@ func (s *Service) ListDependencies(ctx context.Context, ref string) (Dependencie
 	if err != nil {
 		return DependenciesView{}, err
 	}
+	return buildDependenciesView(ctx, rq, task.ID)
+}
 
-	deps, err := rq.ListTaskDependencies(ctx, task.ID)
+func buildDependenciesView(ctx context.Context, q *sqlcgen.Queries, taskID string) (DependenciesView, error) {
+	deps, err := q.ListTaskDependencies(ctx, taskID)
 	if err != nil {
 		return DependenciesView{}, err
 	}
-	dependents, err := rq.ListTaskDependents(ctx, task.ID)
+	dependents, err := q.ListTaskDependents(ctx, taskID)
 	if err != nil {
 		return DependenciesView{}, err
 	}
@@ -1207,7 +1353,7 @@ func (s *Service) ListDependencies(ctx context.Context, ref string) (Dependencie
 	toViews := func(rows []sqlcgen.Task) ([]TaskView, error) {
 		out := make([]TaskView, 0, len(rows))
 		for _, r := range rows {
-			b, bErr := rq.IsTaskBlocked(ctx, r.ID)
+			b, bErr := q.IsTaskBlocked(ctx, r.ID)
 			if bErr != nil {
 				return nil, bErr
 			}
@@ -1232,15 +1378,31 @@ func (s *Service) ListDependencies(ctx context.Context, ref string) (Dependencie
 }
 
 // AddComment appends a comment.created event on the task and wakes /wait subscribers.
-func (s *Service) AddComment(ctx context.Context, caller identity.Caller, ref string, body string) (sqlcgen.Event, error) {
+func (s *Service) AddComment(ctx context.Context, caller identity.Caller, ref string, body string, idem *IdempotencyInput) (AddCommentResult, error) {
+	if replay, err := s.checkIdempotencyRead(ctx, caller.Actor.ID, idem); err != nil {
+		return AddCommentResult{}, err
+	} else if replay != nil {
+		return AddCommentResult{Replayed: replay}, nil
+	}
+
 	if strings.TrimSpace(body) == "" {
-		return sqlcgen.Event{}, validationErr("comment body is required")
+		return AddCommentResult{}, validationErr("comment body is required")
 	}
 
 	now := time.Now().UnixMilli()
-	var ev sqlcgen.Event
+	var (
+		ev       sqlcgen.Event
+		replayed *IdempotencyReplay
+	)
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		if replay, err := checkIdempotencyTx(ctx, q, caller.Actor.ID, idem); err != nil {
+			return err
+		} else if replay != nil {
+			replayed = replay
+			return nil
+		}
+
 		task, err := s.resolveTask(ctx, q, ref)
 		if err != nil {
 			return err
@@ -1261,14 +1423,21 @@ func (s *Service) AddComment(ctx context.Context, caller identity.Caller, ref st
 			Payload:    string(payloadBytes),
 			CreatedAt:  now,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+
+		return saveIdempotencyTx(ctx, q, caller.Actor.ID, idem, http.StatusCreated, ev, now)
 	})
 	if err != nil {
-		return sqlcgen.Event{}, err
+		return AddCommentResult{}, err
+	}
+	if replayed != nil {
+		return AddCommentResult{Replayed: replayed}, nil
 	}
 
 	s.broker.Notify(ev.EntityID)
-	return ev, nil
+	return AddCommentResult{Event: ev}, nil
 }
 
 // QueryTaskEvents returns ordered events for a task after afterID.
@@ -1306,14 +1475,13 @@ func (s *Service) QueryTaskEvents(ctx context.Context, ref string, afterID int64
 }
 
 // WaitForTaskEvents blocks until new events appear after afterEventID or timeout expires.
-func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventID int64, timeout time.Duration) (WaitResult, error) {
+// When timeoutMS is nil, defaultWaitTimeout (30s) is used; when *timeoutMS == 0, it polls once without blocking.
+func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventID int64, timeoutMS *int64) (WaitResult, error) {
 	if afterEventID < 0 {
 		return WaitResult{}, validationErr("after must be non-negative")
 	}
-	if timeout <= 0 {
-		timeout = defaultWaitTimeout
-	} else if timeout > maxWaitTimeout {
-		timeout = maxWaitTimeout
+	if timeoutMS != nil && *timeoutMS < 0 {
+		return WaitResult{}, validationErr("timeout_ms must be non-negative")
 	}
 
 	rq := s.store.ReadQueries()
@@ -1337,6 +1505,18 @@ func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventI
 	}
 	if len(events) > 0 {
 		return WaitResult{Reason: "event", Events: events}, nil
+	}
+
+	if timeoutMS != nil && *timeoutMS == 0 {
+		return WaitResult{Reason: "timeout", Events: []sqlcgen.Event{}}, nil
+	}
+
+	timeout := defaultWaitTimeout
+	if timeoutMS != nil {
+		timeout = time.Duration(*timeoutMS) * time.Millisecond
+		if timeout > maxWaitTimeout {
+			timeout = maxWaitTimeout
+		}
 	}
 
 	ch, unsub := s.broker.Subscribe(task.ID)
@@ -1383,6 +1563,92 @@ func (s *Service) versionConflictErr(ctx context.Context, q *sqlcgen.Queries, cu
 		Actual:   current.Version,
 		Current:  &view,
 	}
+}
+
+func isTerminalStatus(status string) bool {
+	return status == "done" || status == "cancelled"
+}
+
+func isNonTerminalStatus(status string) bool {
+	return status != "done" && status != "cancelled"
+}
+
+func notifyUnblockedDependents(ctx context.Context, q *sqlcgen.Queries, blocker sqlcgen.Task, actorID string, now int64) ([]string, error) {
+	dependents, err := q.ListTaskDependents(ctx, blocker.ID)
+	if err != nil {
+		return nil, err
+	}
+	var unblockedIDs []string
+	for _, dep := range dependents {
+		if dep.DeletedAt != nil || isTerminalStatus(dep.Status) {
+			continue
+		}
+		blocked, err := q.IsTaskBlocked(ctx, dep.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !blocked {
+			if err := appendTaskEvent(ctx, q, dep.ID, actorID, "task.unblocked", "activity", map[string]any{
+				"unblocked_by_task_id": blocker.ID,
+				"unblocked_by_number":  blocker.Number,
+			}, now); err != nil {
+				return nil, err
+			}
+			unblockedIDs = append(unblockedIDs, dep.ID)
+		}
+	}
+	return unblockedIDs, nil
+}
+
+func (s *Service) checkIdempotencyRead(ctx context.Context, actorID string, idem *IdempotencyInput) (*IdempotencyReplay, error) {
+	if idem == nil || idem.Key == "" {
+		return nil, nil
+	}
+	return checkIdempotencyTx(ctx, s.store.ReadQueries(), actorID, idem)
+}
+
+func checkIdempotencyTx(ctx context.Context, q *sqlcgen.Queries, actorID string, idem *IdempotencyInput) (*IdempotencyReplay, error) {
+	if idem == nil || idem.Key == "" {
+		return nil, nil
+	}
+	existing, err := q.GetIdempotencyKey(ctx, sqlcgen.GetIdempotencyKeyParams{
+		ActorID: actorID,
+		Key:     idem.Key,
+	})
+	if err == nil {
+		if existing.RequestHash != idem.RequestHash || existing.Method != idem.Method || existing.Path != idem.Path {
+			return nil, ErrIdempotencyMismatch
+		}
+		return &IdempotencyReplay{
+			Status: int(existing.ResponseStatus),
+			Body:   []byte(existing.ResponseBody),
+		}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func saveIdempotencyTx(ctx context.Context, q *sqlcgen.Queries, actorID string, idem *IdempotencyInput, status int, bodyObj any, now int64) error {
+	if idem == nil || idem.Key == "" {
+		return nil
+	}
+	bodyBytes, err := json.Marshal(bodyObj)
+	if err != nil {
+		return err
+	}
+	_, err = q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+		ActorID:        actorID,
+		Key:            idem.Key,
+		Method:         idem.Method,
+		Path:           idem.Path,
+		RequestHash:    idem.RequestHash,
+		ResponseStatus: int64(status),
+		ResponseBody:   string(bodyBytes),
+		CreatedAt:      now,
+	})
+	return err
 }
 
 func appendTaskEvent(ctx context.Context, q *sqlcgen.Queries, taskID, actorID, eventType, category string, payload any, createdAt int64) error {

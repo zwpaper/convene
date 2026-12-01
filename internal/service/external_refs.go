@@ -61,8 +61,8 @@ func (s *Service) UpsertExternalRef(ctx context.Context, caller identity.Caller,
 
 	now := time.Now().UnixMilli()
 	var (
-		ref           sqlcgen.ExternalRef
-		notifyTaskID  string
+		ref          sqlcgen.ExternalRef
+		notifyTaskID string
 	)
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {

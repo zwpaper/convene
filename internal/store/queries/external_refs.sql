@@ -37,3 +37,7 @@ INSERT INTO idempotency_keys (
     ?, ?, ?, ?, ?, ?, ?, ?
 )
 RETURNING *;
+
+-- name: DeleteExpiredIdempotencyKeys :execrows
+DELETE FROM idempotency_keys
+WHERE created_at < ?;

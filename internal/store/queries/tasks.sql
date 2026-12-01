@@ -93,7 +93,7 @@ SELECT * FROM labels WHERE name = ?;
 -- name: ListLabels :many
 SELECT * FROM labels ORDER BY name ASC;
 
--- name: AttachTaskLabel :exec
+-- name: AttachTaskLabel :execrows
 INSERT INTO task_labels (task_id, label_id) VALUES (?, ?)
 ON CONFLICT DO NOTHING;
 
@@ -107,12 +107,12 @@ JOIN task_labels tl ON tl.label_id = l.id
 WHERE tl.task_id = ?
 ORDER BY l.name ASC;
 
--- name: AddTaskDependency :exec
+-- name: AddTaskDependency :execrows
 INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at)
 VALUES (?, ?, ?)
 ON CONFLICT DO NOTHING;
 
--- name: RemoveTaskDependency :exec
+-- name: RemoveTaskDependency :execrows
 DELETE FROM task_dependencies
 WHERE task_id = ? AND depends_on_task_id = ?;
 

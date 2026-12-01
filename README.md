@@ -30,11 +30,12 @@ JSON-body **query** endpoint, and a **long-poll change feed** (`/wait`) for reac
 ## Build
 
 ```bash
-CGO_ENABLED=0 go build ./cmd/convened
+CGO_ENABLED=0 go build ./cmd/convened ./cmd/convene
 ```
 
-Requires Go 1.26+. The pure-Go SQLite driver (`modernc.org/sqlite`) keeps `CGO_ENABLED=0`
-builds working.
+This produces two binaries: `convened` (the server) and `convene` (an optional CLI for local
+testing and human ergonomics). Requires Go 1.26+. The pure-Go SQLite driver
+(`modernc.org/sqlite`) keeps `CGO_ENABLED=0` builds working.
 
 ## Run
 
@@ -53,6 +54,20 @@ Flags:
 | `--db` | `./convene.db` | SQLite database file path. |
 | `--tailscale` | `false` | **Required in v1.** Enables Tailscale identity header mode. |
 | `--tailscale-host` | `""` | Optional expected `Host` header; set to pin the Serve hostname. |
+| `--idempotency-ttl` | `168h` (7 days) | Retention TTL for stored idempotency keys; `0` disables pruning. |
+
+### Back up the database
+
+`convened db backup` writes a consistent SQLite snapshot without stopping the server:
+
+```bash
+./convened db backup --db ./convene.db --out ./convene-backup.db
+```
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--db` | `./convene.db` | Source SQLite database file path (required). |
+| `--out` | `""` | Destination backup SQLite file path (required). |
 
 ### Expose it with Tailscale Serve
 
@@ -107,20 +122,50 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
   -d '{"assignee_me":true,"statuses":["todo","in_progress"]}'
 ```
 
-The complete endpoint reference, OCC rules, and error codes live in
-[`skills/convene/references/HTTP.md`](skills/convene/references/HTTP.md). For an agent-oriented
-workflow (session checklist, recipes, gotchas), read
-[`skills/convene/SKILL.md`](skills/convene/SKILL.md).
+## CLI (`convene`)
+
+`convene` is a thin, pure-stdlib client over the same HTTP API. It is intended for **local testing
+and human ergonomics** — agents driving the API across nodes should call the HTTP surface directly
+with `curl` (see [`skills/convene/SKILL.md`](skills/convene/SKILL.md)).
+
+```bash
+# Global flags (also read from CONVENE_URL, CONVENE_PROFILE, CONVENE_TAILSCALE_LOGIN)
+./convene --url https://convene.<tailnet>.ts.net --profile planner me
+./convene task query --project CONV --assignee-me --output json
+./convene task wait TASK-1 --after 42 --timeout-ms 30000
+```
+
+| Flag | Purpose |
+| --- | --- |
+| `--url` | Server base URL (env `CONVENE_URL`, default `http://127.0.0.1:8080`). |
+| `--profile`, `--as` | Actor profile sent as `X-Actor-Profile` (env `CONVENE_PROFILE`). |
+| `--tailscale-login` | `Tailscale-User-Login` header (env `CONVENE_TAILSCALE_LOGIN`). |
+| `--tailscale-name` | `Tailscale-User-Name` header (env `CONVENE_TAILSCALE_NAME`). |
+| `--request` | Pretty-print the outgoing HTTP request (headers + JSON body) to stderr. |
+| `--output` | Output format: `text` (default) or `json` (pretty-printed JSON response). |
+
+Commands: `health`, `me`, `actors`, `project` (`create|list|get|update`), `label` (`create|list`),
+`task` (`create|query|get|patch|complete|reopen|assign|unassign|move|delete|comment|events|wait|label-add|label-rm|dep-add|dep-rm`),
+and `ref` (`upsert|lookup`). For task mutations, `--if-match` is optional: when omitted the CLI
+fetches the current `ETag` first.
+
+The complete endpoint reference, OCC rules, and error codes are split by domain under
+[`skills/convene/references/`](skills/convene/references/INDEX.md), starting at
+[`INDEX.md`](skills/convene/references/INDEX.md). For an agent-oriented workflow (session checklist,
+recipes, gotchas), read [`skills/convene/SKILL.md`](skills/convene/SKILL.md).
 
 ## Architecture
 
 ```
-cmd/convened/          Entrypoint: flags, store + service wiring, graceful shutdown
+cmd/convened/           Server entrypoint: flags, store + service wiring, graceful shutdown
+cmd/convene/            Optional CLI for local testing / human ergonomics
+internal/client/        Thin stdlib HTTP client backing the convene CLI
 internal/identity/      Tailscale header auth -> (Principal, Actor) resolution middleware
 internal/httpapi/       Routes, JSON encode/decode, RFC 9457 problems, OCC + idempotency
 internal/service/       Domain logic: tasks, projects, labels, deps, events, wait
 internal/store/         SQLite store (WAL), goose migrations, sqlc-generated queries
 internal/broker/        In-process per-task wakeups backing long-poll /wait
+skills/convene/         Agent skill: SKILL.md + references/INDEX.md and per-domain specs
 sqlc.yaml               sqlc config (schema: migrations, queries: store/queries)
 ```
 

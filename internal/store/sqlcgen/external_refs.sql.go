@@ -9,6 +9,19 @@ import (
 	"context"
 )
 
+const deleteExpiredIdempotencyKeys = `-- name: DeleteExpiredIdempotencyKeys :execrows
+DELETE FROM idempotency_keys
+WHERE created_at < ?
+`
+
+func (q *Queries) DeleteExpiredIdempotencyKeys(ctx context.Context, createdAt int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredIdempotencyKeys, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteExternalRef = `-- name: DeleteExternalRef :exec
 DELETE FROM external_refs
 WHERE entity_type = ? AND entity_id = ? AND provider = ? AND external_id = ?

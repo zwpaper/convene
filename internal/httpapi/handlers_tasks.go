@@ -3,7 +3,6 @@ package httpapi
 import (
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/zwpaper/convene/internal/service"
 )
@@ -252,19 +251,28 @@ func (s *Server) handleAddTaskLabels(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	body, ok := readBodyBytes(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Labels []string `json:"labels"`
 	}
-	if !decodeJSON(w, r, &req, false) {
+	if !decodeJSONBytes(w, r, body, &req, false) {
 		return
 	}
-	labels, err := s.svc.AddTaskLabels(r.Context(), caller, r.PathValue("ref"), req.Labels)
+	idem := buildIdempotencyInput(r, body)
+	res, err := s.svc.AddTaskLabels(r.Context(), caller, r.PathValue("ref"), req.Labels, idem)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return
 	}
+	if res.Replayed != nil {
+		writeIdempotencyReplay(w, res.Replayed)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"labels": labels,
+		"labels": res.Labels,
 	})
 }
 
@@ -297,11 +305,15 @@ func (s *Server) handleAddDependency(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	body, ok := readBodyBytes(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		DependsOn       string `json:"depends_on"`
 		DependsOnTaskID string `json:"depends_on_task_id"`
 	}
-	if !decodeJSON(w, r, &req, false) {
+	if !decodeJSONBytes(w, r, body, &req, false) {
 		return
 	}
 	depRef := strings.TrimSpace(req.DependsOn)
@@ -312,16 +324,17 @@ func (s *Server) handleAddDependency(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, r, &service.ValidationError{Message: "depends_on is required"})
 		return
 	}
-	if err := s.svc.AddDependency(r.Context(), caller, r.PathValue("ref"), depRef); err != nil {
-		writeServiceError(w, r, err)
-		return
-	}
-	deps, err := s.svc.ListDependencies(r.Context(), r.PathValue("ref"))
+	idem := buildIdempotencyInput(r, body)
+	res, err := s.svc.AddDependency(r.Context(), caller, r.PathValue("ref"), depRef, idem)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, deps)
+	if res.Replayed != nil {
+		writeIdempotencyReplay(w, res.Replayed)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res.Dependencies)
 }
 
 func (s *Server) handleRemoveDependency(w http.ResponseWriter, r *http.Request) {
@@ -341,18 +354,27 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	body, ok := readBodyBytes(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Body string `json:"body"`
 	}
-	if !decodeJSON(w, r, &req, false) {
+	if !decodeJSONBytes(w, r, body, &req, false) {
 		return
 	}
-	ev, err := s.svc.AddComment(r.Context(), caller, r.PathValue("ref"), req.Body)
+	idem := buildIdempotencyInput(r, body)
+	res, err := s.svc.AddComment(r.Context(), caller, r.PathValue("ref"), req.Body, idem)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, ev)
+	if res.Replayed != nil {
+		writeIdempotencyReplay(w, res.Replayed)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res.Event)
 }
 
 func (s *Server) handleQueryTaskEvents(w http.ResponseWriter, r *http.Request) {
@@ -382,18 +404,13 @@ func (s *Server) handleWaitTaskEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		After     int64 `json:"after"`
-		TimeoutMS int64 `json:"timeout_ms"`
+		After     int64  `json:"after"`
+		TimeoutMS *int64 `json:"timeout_ms"`
 	}
 	if !decodeJSON(w, r, &req, true) {
 		return
 	}
-	if req.TimeoutMS < 0 {
-		writeServiceError(w, r, &service.ValidationError{Message: "timeout_ms must be non-negative"})
-		return
-	}
-	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
-	res, err := s.svc.WaitForTaskEvents(r.Context(), r.PathValue("ref"), req.After, timeout)
+	res, err := s.svc.WaitForTaskEvents(r.Context(), r.PathValue("ref"), req.After, req.TimeoutMS)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return

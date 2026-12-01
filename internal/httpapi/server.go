@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/zwpaper/convene/internal/identity"
 	"github.com/zwpaper/convene/internal/service"
@@ -25,6 +27,7 @@ func requestIDFromContext(ctx context.Context) string {
 
 // Server exposes the Convene HTTP API.
 type Server struct {
+	store   *store.Store
 	svc     *service.Service
 	handler http.Handler
 }
@@ -32,7 +35,10 @@ type Server struct {
 // NewServer constructs an HTTP API server with healthz unauthenticated and /api/v1/
 // routes protected by identity.Middleware.
 func NewServer(s *store.Store, svc *service.Service, idCfg identity.Config) *Server {
-	srv := &Server{svc: svc}
+	srv := &Server{
+		store: s,
+		svc:   svc,
+	}
 
 	if idCfg.ErrorHandler == nil {
 		idCfg.ErrorHandler = func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string) {
@@ -50,9 +56,9 @@ func NewServer(s *store.Store, svc *service.Service, idCfg identity.Config) *Ser
 
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("GET /healthz", srv.handleHealthz)
-	rootMux.Handle("/api/", identity.Middleware(s, idCfg)(apiMux))
+	rootMux.Handle("/api/", identity.Middleware(s, idCfg)(captureActorMiddleware(apiMux)))
 
-	srv.handler = requestIDMiddleware(rootMux)
+	srv.handler = requestIDMiddleware(accessLogMiddleware(rootMux))
 	return srv
 }
 
@@ -108,8 +114,84 @@ func (s *Server) registerAPIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/external-refs/lookup", s.handleLookupExternalRef)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if s.store == nil || s.store.Ping(ctx) != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type accessLogMeta struct {
+	actorID string
+}
+
+type accessLogMetaKey struct{}
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func captureActorMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if caller, ok := identity.FromContext(r.Context()); ok {
+			if meta, mOk := r.Context().Value(accessLogMetaKey{}).(*accessLogMeta); mOk && meta != nil {
+				meta.actorID = caller.Actor.ID
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func accessLogMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		meta := &accessLogMeta{}
+		ctx := context.WithValue(r.Context(), accessLogMetaKey{}, meta)
+		sw := &statusResponseWriter{
+			ResponseWriter: w,
+			status:         http.StatusOK,
+		}
+
+		next.ServeHTTP(sw, r.WithContext(ctx))
+
+		durationMs := time.Since(start).Milliseconds()
+		attrs := []slog.Attr{
+			slog.String("request_id", requestIDFromContext(ctx)),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("status", sw.status),
+			slog.Int64("duration_ms", durationMs),
+		}
+		if meta.actorID != "" {
+			attrs = append(attrs, slog.String("actor_id", meta.actorID))
+		}
+		slog.Default().LogAttrs(ctx, slog.LevelInfo, "http_request", attrs...)
+	})
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {

@@ -8,8 +8,9 @@ compatibility: Requires network access to a running `convened` server reachable 
 
 Convene is a Tailscale-authenticated task tracker. Every request authenticates as a
 **(Principal, Actor)** pair and every task mutation is guarded by optimistic concurrency.
-This skill is the day-to-day playbook. The full endpoint/field/error reference is in
-[`references/HTTP.md`](references/HTTP.md) — read it before touching an endpoint not shown here.
+This skill is the day-to-day playbook; it is **HTTP-only** — drive the API directly with `curl`
+and JSON bodies (agents often run on nodes without the `convene` CLI). Load the focused spec you
+need from [`references/INDEX.md`](references/INDEX.md) rather than reading everything.
 
 ## Session checklist
 
@@ -57,7 +58,8 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
 ```
 
 Response: `{"tasks":[…],"next_cursor":"…","has_more":false}`. Follow `next_cursor` by echoing it
-back as `"cursor"` with the same `sort` to page. `assignee_me:true` resolves to your actor.
+back as `"cursor"` with the same `sort` to page. `assignee_me:true` resolves to your actor. An
+unknown `project_id` returns `404 not_found` (not an empty list).
 
 ### Create a task
 
@@ -120,11 +122,13 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/move" \
 
 ### Comment
 
-`POST /api/v1/tasks/{ref}/comments` appends a `comment.created` event. No `If-Match` needed.
+`POST /api/v1/tasks/{ref}/comments` appends a `comment.created` event. No `If-Match` needed;
+`Idempotency-Key` is supported.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
   -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: comment-001' \
   -d '{"body":"Started work; blocked on review."}'
 ```
 
@@ -143,7 +147,7 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/events/query" \
 ### Wait for task updates
 
 `POST /api/v1/tasks/{ref}/wait` long-polls until an event appears after `after` or the timeout
-expires. Use it to react to comments or edits without hammering the API.
+expires. Use it to react to comments, edits, or `task.unblocked` without hammering the API.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
@@ -151,8 +155,9 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
   -d '{"after":42,"timeout_ms":30000}'
 ```
 
-Result: `{"reason":"event","events":[…]}` or `{"reason":"timeout","events":[]}`. Default timeout
-is 30s, capped at 60s.
+Result: `{"reason":"event","events":[…]}` or `{"reason":"timeout","events":[]}`. `timeout_ms`
+defaults to 30s when omitted, is capped at 60s, and `timeout_ms: 0` returns immediately
+(non-blocking poll-once).
 
 ## Gotchas
 
@@ -164,9 +169,18 @@ is 30s, capped at 60s.
   `current` field containing the full latest task. Read `current.version`, merge your intended
   change, and retry **exactly once** with `If-Match: "v<current.version>"`. Do not blind-retry the
   same version.
+- **`Idempotency-Key` is supported on `POST /tasks`, `/comments`, `/labels`, and `/dependencies`.**
+  Same actor + same key + identical request replays the original response
+  (`Idempotency-Replayed: true`); the same key with a different body is `422`. Re-adding an
+  already-attached label or an existing dependency is a no-op that emits **no duplicate event**.
 - **`blocked` is derived, not a status.** A task is *blocked* when it depends on another task that
   is not `done`/`cancelled`. You see it as the read-only boolean `is_blocked` and can filter with
   `"blocked":true|false`; you never set it.
+- **`task.unblocked` wakes `/wait`.** When a task's last blocker is completed, cancelled,
+  soft-deleted, or has its dependency removed, the server appends `task.unblocked` to each newly
+  unblocked dependent task and wakes any `/wait` subscriber on it — no polling required.
+- **Unknown `project_id` in `POST /api/v1/tasks/query` is a `404`.** A UUID or key that does not
+  resolve returns `404 not_found`, not an empty task list.
 - **`status` is a 5-value enum:** `backlog`, `todo`, `in_progress`, `done`, `cancelled`. Omit it on
   create to get `todo`. Any other value is a `400`.
 - **Attribution fields in the body are ignored.** `created_by`, `updated_by`, and `actor_id` sent
@@ -175,6 +189,10 @@ is 30s, capped at 60s.
 - **`/wait` timeouts are not errors.** A timeout returns `200 {"reason":"timeout","events":[]}`. Do
   **not** tight-loop retry — re-issue `/wait` with the same `after` and a sensible timeout, or
   fall back to `/events/query` for a bounded poll.
+- **A `/wait` disconnect is transient.** On `SIGTERM`/shutdown `convened` immediately cancels
+  active `/wait` requests, so a call can fail with a connection reset, EOF, or `503`. Treat that as
+  transient — **not** a timeout and **not** a permanent failure. Retry from your last seen `after`
+  event ID with bounded backoff; no events are lost. Never tight-loop.
 
 ## Validation loop
 
@@ -190,6 +208,7 @@ After every write, close the loop before moving on:
 
 ## Reference
 
-- **[`references/HTTP.md`](references/HTTP.md)** — complete, exact HTTP surface: every route and
-  method, request/response JSON shapes, headers, OCC and idempotency rules, and RFC 9457 error
-  codes.
+- **[`references/INDEX.md`](references/INDEX.md)** — routing table to the focused specs:
+  `conventions.md` (identity headers, task refs, OCC, idempotency, error codes), `identity.md`,
+  `projects-labels.md`, `tasks.md`, `events-wait.md`, and `external-refs.md`. Load only what the
+  task needs.

@@ -5,6 +5,7 @@
 
 # Compiled binary
 /convened
+/convene
 
 # Build output
 /bin/

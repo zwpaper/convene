@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"runtime"
 	"strings"
 
@@ -158,4 +159,51 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(q *sqlcgen.Queries) err
 // ReadQueries returns a sqlc Queries handle backed by the concurrent ReadDB pool.
 func (s *Store) ReadQueries() *sqlcgen.Queries {
 	return sqlcgen.New(s.ReadDB)
+}
+
+// Ping verifies database connectivity on ReadDB.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.ReadDB == nil {
+		return errors.New("store: read db is not initialized")
+	}
+	return s.ReadDB.PingContext(ctx)
+}
+
+// PruneIdempotencyKeys deletes idempotency keys older than olderThanMs (epoch millis).
+func (s *Store) PruneIdempotencyKeys(ctx context.Context, olderThanMs int64) (int64, error) {
+	var deleted int64
+	err := s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		var txErr error
+		deleted, txErr = q.DeleteExpiredIdempotencyKeys(ctx, olderThanMs)
+		return txErr
+	})
+	return deleted, err
+}
+
+// BackupTo creates a consistent snapshot of the database at destPath using SQLite VACUUM INTO.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	dest := strings.TrimSpace(destPath)
+	if dest == "" {
+		return errors.New("store: backup destination path must not be empty")
+	}
+
+	info, err := os.Stat(dest)
+	if err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("store: backup destination %q is a directory", dest)
+		}
+		if info.Size() > 0 {
+			return fmt.Errorf("store: backup destination %q already exists and is non-empty", dest)
+		}
+		if err := os.Remove(dest); err != nil {
+			return fmt.Errorf("store: remove empty backup destination: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("store: inspect backup destination: %w", err)
+	}
+
+	if _, err := s.WriteDB.ExecContext(ctx, "VACUUM INTO ?", dest); err != nil {
+		return fmt.Errorf("store: vacuum into %q: %w", dest, err)
+	}
+	return nil
 }

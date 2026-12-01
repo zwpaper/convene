@@ -9,7 +9,7 @@ import (
 	"context"
 )
 
-const addTaskDependency = `-- name: AddTaskDependency :exec
+const addTaskDependency = `-- name: AddTaskDependency :execrows
 INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at)
 VALUES (?, ?, ?)
 ON CONFLICT DO NOTHING
@@ -21,12 +21,15 @@ type AddTaskDependencyParams struct {
 	CreatedAt       int64  `json:"created_at"`
 }
 
-func (q *Queries) AddTaskDependency(ctx context.Context, arg AddTaskDependencyParams) error {
-	_, err := q.db.ExecContext(ctx, addTaskDependency, arg.TaskID, arg.DependsOnTaskID, arg.CreatedAt)
-	return err
+func (q *Queries) AddTaskDependency(ctx context.Context, arg AddTaskDependencyParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, addTaskDependency, arg.TaskID, arg.DependsOnTaskID, arg.CreatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
-const attachTaskLabel = `-- name: AttachTaskLabel :exec
+const attachTaskLabel = `-- name: AttachTaskLabel :execrows
 INSERT INTO task_labels (task_id, label_id) VALUES (?, ?)
 ON CONFLICT DO NOTHING
 `
@@ -36,9 +39,12 @@ type AttachTaskLabelParams struct {
 	LabelID string `json:"label_id"`
 }
 
-func (q *Queries) AttachTaskLabel(ctx context.Context, arg AttachTaskLabelParams) error {
-	_, err := q.db.ExecContext(ctx, attachTaskLabel, arg.TaskID, arg.LabelID)
-	return err
+func (q *Queries) AttachTaskLabel(ctx context.Context, arg AttachTaskLabelParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, attachTaskLabel, arg.TaskID, arg.LabelID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const checkDependencyCycle = `-- name: CheckDependencyCycle :one
@@ -544,7 +550,7 @@ func (q *Queries) NextTaskNumber(ctx context.Context) (int64, error) {
 	return last, err
 }
 
-const removeTaskDependency = `-- name: RemoveTaskDependency :exec
+const removeTaskDependency = `-- name: RemoveTaskDependency :execrows
 DELETE FROM task_dependencies
 WHERE task_id = ? AND depends_on_task_id = ?
 `
@@ -554,9 +560,12 @@ type RemoveTaskDependencyParams struct {
 	DependsOnTaskID string `json:"depends_on_task_id"`
 }
 
-func (q *Queries) RemoveTaskDependency(ctx context.Context, arg RemoveTaskDependencyParams) error {
-	_, err := q.db.ExecContext(ctx, removeTaskDependency, arg.TaskID, arg.DependsOnTaskID)
-	return err
+func (q *Queries) RemoveTaskDependency(ctx context.Context, arg RemoveTaskDependencyParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, removeTaskDependency, arg.TaskID, arg.DependsOnTaskID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const softDeleteTask = `-- name: SoftDeleteTask :one
