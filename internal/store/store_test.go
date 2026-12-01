@@ -1281,3 +1281,57 @@ func TestPingPruneIdempotencyAndBackupTo(t *testing.T) {
 		t.Fatalf("backup task mismatch: got=%+v err=%v", gotTask, err)
 	}
 }
+
+func TestListBlockedTaskIDsAndQueryStatusValidation(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	_, actor, project := seedActorAndProject(t, s)
+	now := time.Now().UnixMilli()
+
+	// Invalid status in QueryTasks returns ErrInvalidQuery
+	if _, err := s.QueryTasks(ctx, store.TaskQuery{
+		Statuses: []string{"todo", "bogus"},
+	}); !errors.Is(err, store.ErrInvalidQuery) {
+		t.Fatalf("QueryTasks invalid status err = %v, want ErrInvalidQuery", err)
+	}
+
+	tOpen := createTaskHelper(t, s, project.ID, actor.ID, "Open blocker", "", "todo", 1, nil, nil, 1.0, now)
+	tDone := createTaskHelper(t, s, project.ID, actor.ID, "Done blocker", "", "done", 1, nil, nil, 2.0, now)
+	tBlocked := createTaskHelper(t, s, project.ID, actor.ID, "Blocked task", "", "todo", 1, nil, nil, 3.0, now)
+	tUnblocked := createTaskHelper(t, s, project.ID, actor.ID, "Unblocked task", "", "todo", 1, nil, nil, 4.0, now)
+
+	err := s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		if _, err := q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+			TaskID:          tBlocked.ID,
+			DependsOnTaskID: tOpen.ID,
+			CreatedAt:       now,
+		}); err != nil {
+			return err
+		}
+		_, err := q.AddTaskDependency(ctx, sqlcgen.AddTaskDependencyParams{
+			TaskID:          tUnblocked.ID,
+			DependsOnTaskID: tDone.ID,
+			CreatedAt:       now,
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed dependencies: %v", err)
+	}
+
+	blockedMap, err := s.ListBlockedTaskIDs(ctx, []string{tOpen.ID, tDone.ID, tBlocked.ID, tUnblocked.ID, tBlocked.ID})
+	if err != nil {
+		t.Fatalf("ListBlockedTaskIDs: %v", err)
+	}
+	if !blockedMap[tBlocked.ID] {
+		t.Fatalf("expected %s to be blocked", tBlocked.ID)
+	}
+	if blockedMap[tUnblocked.ID] || blockedMap[tOpen.ID] || blockedMap[tDone.ID] {
+		t.Fatalf("unexpected blocked tasks in map: %+v", blockedMap)
+	}
+
+	emptyMap, err := s.ListBlockedTaskIDs(ctx, nil)
+	if err != nil || len(emptyMap) != 0 {
+		t.Fatalf("ListBlockedTaskIDs(nil) = (%+v, %v)", emptyMap, err)
+	}
+}

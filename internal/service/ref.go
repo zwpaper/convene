@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -165,6 +166,44 @@ type TaskView struct {
 	Dependents     []TaskView            `json:"dependents,omitzero"`
 	ExternalRefs   []sqlcgen.ExternalRef `json:"external_refs,omitzero"`
 	Subtasks       []TaskView            `json:"subtasks,omitzero"`
+}
+
+// MarshalJSON omits optional include slices when nil (not requested), while preserving
+// explicitly requested empty slices as [] in the JSON output.
+func (v TaskView) MarshalJSON() ([]byte, error) {
+	type taskViewAlias TaskView
+	type taskViewOut struct {
+		taskViewAlias
+		Labels       *[]sqlcgen.Label       `json:"labels,omitempty"`
+		Dependencies *[]TaskView            `json:"dependencies,omitempty"`
+		Dependents   *[]TaskView            `json:"dependents,omitempty"`
+		ExternalRefs *[]sqlcgen.ExternalRef `json:"external_refs,omitempty"`
+		Subtasks     *[]TaskView            `json:"subtasks,omitempty"`
+	}
+	out := taskViewOut{
+		taskViewAlias: taskViewAlias(v),
+	}
+	if v.Labels != nil {
+		s := v.Labels
+		out.Labels = &s
+	}
+	if v.Dependencies != nil {
+		s := v.Dependencies
+		out.Dependencies = &s
+	}
+	if v.Dependents != nil {
+		s := v.Dependents
+		out.Dependents = &s
+	}
+	if v.ExternalRefs != nil {
+		s := v.ExternalRefs
+		out.ExternalRefs = &s
+	}
+	if v.Subtasks != nil {
+		s := v.Subtasks
+		out.Subtasks = &s
+	}
+	return json.Marshal(out)
 }
 
 func taskToView(t sqlcgen.Task, isBlocked bool) TaskView {

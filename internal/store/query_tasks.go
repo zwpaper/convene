@@ -163,6 +163,11 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 	if len(q.Statuses) > 0 {
 		placeholders := make([]string, len(q.Statuses))
 		for i, st := range q.Statuses {
+			switch st {
+			case "backlog", "todo", "in_progress", "done", "cancelled":
+			default:
+				return TaskQueryResult{}, fmt.Errorf("%w: invalid status %q", ErrInvalidQuery, st)
+			}
 			placeholders[i] = "?"
 			args = append(args, st)
 		}

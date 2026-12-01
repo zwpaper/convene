@@ -440,11 +440,7 @@ func (s *Service) GetTask(ctx context.Context, ref string, includes ...string) (
 		return TaskView{}, err
 	}
 
-	blocked, err := rq.IsTaskBlocked(ctx, task.ID)
-	if err != nil {
-		return TaskView{}, err
-	}
-	view := taskToView(task, blocked)
+	view := taskToView(task, false)
 
 	nestedIDs := []string{task.ID}
 
@@ -466,11 +462,7 @@ func (s *Service) GetTask(ctx context.Context, ref string, includes ...string) (
 		}
 		depViews := make([]TaskView, 0, len(deps))
 		for _, dep := range deps {
-			depBlocked, err := rq.IsTaskBlocked(ctx, dep.ID)
-			if err != nil {
-				return TaskView{}, err
-			}
-			depViews = append(depViews, taskToView(dep, depBlocked))
+			depViews = append(depViews, taskToView(dep, false))
 			nestedIDs = append(nestedIDs, dep.ID)
 		}
 		view.Dependencies = depViews
@@ -481,11 +473,7 @@ func (s *Service) GetTask(ctx context.Context, ref string, includes ...string) (
 		}
 		dependentViews := make([]TaskView, 0, len(dependents))
 		for _, dep := range dependents {
-			depBlocked, err := rq.IsTaskBlocked(ctx, dep.ID)
-			if err != nil {
-				return TaskView{}, err
-			}
-			dependentViews = append(dependentViews, taskToView(dep, depBlocked))
+			dependentViews = append(dependentViews, taskToView(dep, false))
 			nestedIDs = append(nestedIDs, dep.ID)
 		}
 		view.Dependents = dependentViews
@@ -512,28 +500,32 @@ func (s *Service) GetTask(ctx context.Context, ref string, includes ...string) (
 		}
 		subViews := make([]TaskView, 0, len(subs))
 		for _, sub := range subs {
-			subBlocked, err := rq.IsTaskBlocked(ctx, sub.ID)
-			if err != nil {
-				return TaskView{}, err
-			}
-			subViews = append(subViews, taskToView(sub, subBlocked))
+			subViews = append(subViews, taskToView(sub, false))
 			nestedIDs = append(nestedIDs, sub.ID)
 		}
 		view.Subtasks = subViews
 	}
 
+	blockedMap, err := s.store.ListBlockedTaskIDs(ctx, nestedIDs)
+	if err != nil {
+		return TaskView{}, err
+	}
 	lastEvents, err := s.store.GetLatestTaskEventIDs(ctx, nestedIDs)
 	if err != nil {
 		return TaskView{}, err
 	}
+	view.IsBlocked = blockedMap[view.ID]
 	view.LastEventID = lastEvents[view.ID]
 	for i := range view.Dependencies {
+		view.Dependencies[i].IsBlocked = blockedMap[view.Dependencies[i].ID]
 		view.Dependencies[i].LastEventID = lastEvents[view.Dependencies[i].ID]
 	}
 	for i := range view.Dependents {
+		view.Dependents[i].IsBlocked = blockedMap[view.Dependents[i].ID]
 		view.Dependents[i].LastEventID = lastEvents[view.Dependents[i].ID]
 	}
 	for i := range view.Subtasks {
+		view.Subtasks[i].IsBlocked = blockedMap[view.Subtasks[i].ID]
 		view.Subtasks[i].LastEventID = lastEvents[view.Subtasks[i].ID]
 	}
 
@@ -721,6 +713,7 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 	var blocked bool
 	var unblockedIDs []string
 	var resultView TaskView
+	var mutated bool
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -809,6 +802,39 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			pos = *input.Position
 		}
 
+		statusChanged := status != task.Status
+		assigneeChanged := !optStrEqual(task.AssigneeID, assigneeID)
+		parentChanged := !optStrEqual(task.ParentTaskID, parentTaskID)
+
+		changedFields := make([]string, 0, 6)
+		if title != task.Title {
+			changedFields = append(changedFields, "title")
+		}
+		if desc != task.Description {
+			changedFields = append(changedFields, "description")
+		}
+		if priority != task.Priority {
+			changedFields = append(changedFields, "priority")
+		}
+		if !optInt64Equal(task.DueAt, dueAt) {
+			changedFields = append(changedFields, "due_at")
+		}
+		if !optInt64Equal(task.StartAt, startAt) {
+			changedFields = append(changedFields, "start_at")
+		}
+		if pos != task.Position {
+			changedFields = append(changedFields, "position")
+		}
+
+		if !statusChanged && !assigneeChanged && !parentChanged && len(changedFields) == 0 {
+			blocked, err = q.IsTaskBlocked(ctx, task.ID)
+			if err != nil {
+				return err
+			}
+			resultView, err = buildEnrichedSingleTaskView(ctx, q, task, blocked)
+			return err
+		}
+
 		updated, err = q.UpdateTaskOCC(ctx, sqlcgen.UpdateTaskOCCParams{
 			ParentTaskID: parentTaskID,
 			Title:        title,
@@ -835,8 +861,9 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			}
 			return err
 		}
+		mutated = true
 
-		if status != task.Status {
+		if statusChanged {
 			if err := appendTaskEvent(ctx, q, updated.ID, caller.Actor.ID, "task.status_changed", "activity", map[string]any{
 				"from": task.Status,
 				"to":   status,
@@ -845,7 +872,7 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			}
 		}
 
-		if !optStrEqual(task.AssigneeID, assigneeID) {
+		if assigneeChanged {
 			if err := appendTaskEvent(ctx, q, updated.ID, caller.Actor.ID, "task.assigned", "activity", map[string]any{
 				"from": task.AssigneeID,
 				"to":   assigneeID,
@@ -854,7 +881,7 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			}
 		}
 
-		if !optStrEqual(task.ParentTaskID, parentTaskID) {
+		if parentChanged {
 			if err := appendTaskEvent(ctx, q, updated.ID, caller.Actor.ID, "task.parent_changed", "activity", map[string]any{
 				"from": task.ParentTaskID,
 				"to":   parentTaskID,
@@ -863,26 +890,7 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 			}
 		}
 
-		changedFields := make([]string, 0, 6)
-		if title != task.Title {
-			changedFields = append(changedFields, "title")
-		}
-		if desc != task.Description {
-			changedFields = append(changedFields, "description")
-		}
-		if priority != task.Priority {
-			changedFields = append(changedFields, "priority")
-		}
-		if !optInt64Equal(task.DueAt, dueAt) {
-			changedFields = append(changedFields, "due_at")
-		}
-		if !optInt64Equal(task.StartAt, startAt) {
-			changedFields = append(changedFields, "start_at")
-		}
-		if pos != task.Position {
-			changedFields = append(changedFields, "position")
-		}
-		if len(changedFields) > 0 || (status == task.Status && optStrEqual(task.AssigneeID, assigneeID) && optStrEqual(task.ParentTaskID, parentTaskID)) {
+		if len(changedFields) > 0 {
 			if err := appendTaskEvent(ctx, q, updated.ID, caller.Actor.ID, "task.updated", "activity", map[string]any{
 				"fields": changedFields,
 			}, now); err != nil {
@@ -906,6 +914,9 @@ func (s *Service) PatchTask(ctx context.Context, caller identity.Caller, ref str
 	})
 	if err != nil {
 		return TaskView{}, err
+	}
+	if !mutated {
+		return resultView, nil
 	}
 
 	s.broker.Notify(updated.ID)
@@ -1565,6 +1576,7 @@ func (s *Service) RemoveTaskLabel(ctx context.Context, caller identity.Caller, r
 
 	now := time.Now().UnixMilli()
 	var taskID string
+	var removed bool
 
 	err := s.store.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		task, err := s.resolveTask(ctx, q, ref)
@@ -1573,30 +1585,34 @@ func (s *Service) RemoveTaskLabel(ctx context.Context, caller identity.Caller, r
 		}
 		taskID = task.ID
 
-		lbl, err := q.GetLabelByName(ctx, trimmed)
+		lbl, err := resolveLabel(ctx, q, trimmed)
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return notFoundErr(fmt.Sprintf("label %q not found", trimmed))
-			}
 			return err
 		}
 
-		if err := q.DetachTaskLabel(ctx, sqlcgen.DetachTaskLabelParams{
+		n, err := q.DetachTaskLabel(ctx, sqlcgen.DetachTaskLabelParams{
 			TaskID:  task.ID,
 			LabelID: lbl.ID,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 
-		return appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.label_removed", "activity", map[string]any{
-			"label": lbl.Name,
-		}, now)
+		if n > 0 {
+			removed = true
+			return appendTaskEvent(ctx, q, task.ID, caller.Actor.ID, "task.label_removed", "activity", map[string]any{
+				"label": lbl.Name,
+			}, now)
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	s.broker.Notify(taskID)
+	if removed {
+		s.broker.Notify(taskID)
+	}
 	return nil
 }
 

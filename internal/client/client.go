@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Config configures a Convene HTTP API client.
@@ -723,20 +724,29 @@ func (c *Client) DeleteTask(ctx context.Context, ref, ifMatch string) (Task, Raw
 func (c *Client) RestoreTask(ctx context.Context, ref, explicitIfMatch string) (Task, RawResponse, error) {
 	ifMatch := NormalizeIfMatch(explicitIfMatch)
 	if ifMatch == "" {
-		res, _, err := c.QueryTasks(ctx, TaskQueryInput{
-			IncludeDeleted:  true,
-			IncludeClosed:   true,
-			IncludeDeferred: true,
-			Limit:           200,
-		})
-		if err == nil {
-			trimmed := strings.TrimSpace(ref)
+		trimmed := strings.TrimSpace(ref)
+		cursor := ""
+		for {
+			res, _, err := c.QueryTasks(ctx, TaskQueryInput{
+				IncludeDeleted:  true,
+				IncludeClosed:   true,
+				IncludeDeferred: true,
+				Limit:           200,
+				Cursor:          cursor,
+			})
+			if err != nil {
+				break
+			}
 			for _, t := range res.Tasks {
 				if t.ID == trimmed || strings.EqualFold(t.ReadableID, trimmed) || "#"+strconv.FormatInt(t.Number, 10) == trimmed {
 					ifMatch = fmt.Sprintf(`"v%d"`, t.Version)
 					break
 				}
 			}
+			if ifMatch != "" || !res.HasMore || res.NextCursor == "" {
+				break
+			}
+			cursor = res.NextCursor
 		}
 	}
 	headers := map[string]string{}
@@ -779,16 +789,78 @@ func (c *Client) BulkPatchTasks(ctx context.Context, items []map[string]any) (Bu
 
 func (c *Client) BulkCompleteTasks(ctx context.Context, items []BulkCompleteItem) (BulkTaskResponse, RawResponse, error) {
 	resolved := make([]BulkCompleteItem, len(items))
+	var needResolve []int
 	for i, it := range items {
-		ifMatch, err := c.resolveIfMatch(ctx, it.Ref, it.IfMatch)
+		if normalized := NormalizeIfMatch(it.IfMatch); normalized != "" {
+			resolved[i] = BulkCompleteItem{
+				Ref:     it.Ref,
+				IfMatch: normalized,
+			}
+		} else {
+			needResolve = append(needResolve, i)
+		}
+	}
+
+	if len(needResolve) == 1 {
+		idx := needResolve[0]
+		ifMatch, err := c.resolveIfMatch(ctx, items[idx].Ref, "")
 		if err != nil {
 			return BulkTaskResponse{}, RawResponse{}, err
 		}
-		resolved[i] = BulkCompleteItem{
-			Ref:     it.Ref,
+		resolved[idx] = BulkCompleteItem{
+			Ref:     items[idx].Ref,
 			IfMatch: ifMatch,
 		}
+	} else if len(needResolve) > 1 {
+		const maxWorkers = 8
+		workers := len(needResolve)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+
+		poolCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		jobs := make(chan int, len(needResolve))
+		for _, idx := range needResolve {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var (
+			wg       sync.WaitGroup
+			errOnce  sync.Once
+			firstErr error
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if poolCtx.Err() != nil {
+						return
+					}
+					ifMatch, err := c.resolveIfMatch(poolCtx, items[idx].Ref, "")
+					if err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+					resolved[idx] = BulkCompleteItem{
+						Ref:     items[idx].Ref,
+						IfMatch: ifMatch,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return BulkTaskResponse{}, RawResponse{}, firstErr
+		}
 	}
+
 	raw, err := c.DoJSON(ctx, http.MethodPost, "/api/v1/tasks/bulk/complete", map[string]any{
 		"items": resolved,
 	}, nil)

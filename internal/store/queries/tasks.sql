@@ -123,7 +123,7 @@ DELETE FROM labels WHERE id = ?;
 INSERT INTO task_labels (task_id, label_id) VALUES (?, ?)
 ON CONFLICT DO NOTHING;
 
--- name: DetachTaskLabel :exec
+-- name: DetachTaskLabel :execrows
 DELETE FROM task_labels WHERE task_id = ? AND label_id = ?;
 
 -- name: ListTaskLabels :many

@@ -1241,6 +1241,9 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		t.Fatalf("GET includes mismatch: labels=%d deps=%d refs=%d subs=%d",
 			len(gotParent.Labels), len(gotParent.Dependencies), len(gotParent.ExternalRefs), len(gotParent.Subtasks))
 	}
+	if !gotParent.IsBlocked || gotParent.Dependencies[0].IsBlocked {
+		t.Fatalf("unexpected IsBlocked: parent=%v dep=%v", gotParent.IsBlocked, gotParent.Dependencies[0].IsBlocked)
+	}
 	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Via == nil {
 		t.Fatalf("unexpected subtask enrichment: %+v", gotParent.Subtasks)
 	}
@@ -1249,6 +1252,9 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 	decodeBody(t, env.do(http.MethodGet, "/api/v1/tasks/"+blocker.ReadableID+"?include=dependencies", alice, nil, nil), &gotBlocker)
 	if len(gotBlocker.Dependents) != 1 || gotBlocker.Dependents[0].ID != parent.ID {
 		t.Fatalf("expected blocker.Dependents to contain parent, got %+v", gotBlocker.Dependents)
+	}
+	if gotBlocker.IsBlocked || !gotBlocker.Dependents[0].IsBlocked {
+		t.Fatalf("unexpected blocker/dependent IsBlocked: blocker=%v dependent=%v", gotBlocker.IsBlocked, gotBlocker.Dependents[0].IsBlocked)
 	}
 
 	// Query with includes + FTS5 edge-case strings (never 500!).

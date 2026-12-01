@@ -88,6 +88,42 @@ GROUP BY task_id`, inClause)
 	return out, nil
 }
 
+// ListBlockedTaskIDs batch-checks which of the given task IDs are currently blocked
+// by at least one non-deleted, non-terminal dependency.
+func (s *Store) ListBlockedTaskIDs(ctx context.Context, taskIDs []string) (map[string]bool, error) {
+	unique := dedupNonEmpty(taskIDs)
+	out := make(map[string]bool, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	inClause, args := makeInPlaceholders(unique)
+	query := fmt.Sprintf(`SELECT DISTINCT td.task_id
+FROM task_dependencies td
+JOIN tasks dep ON dep.id = td.depends_on_task_id
+WHERE td.task_id IN (%s)
+  AND dep.deleted_at IS NULL
+  AND dep.status NOT IN ('done', 'cancelled')`, inClause)
+
+	rows, err := s.ReadDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: batch list blocked task ids: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var taskID string
+		if err := rows.Scan(&taskID); err != nil {
+			return nil, fmt.Errorf("store: scan blocked task id: %w", err)
+		}
+		out[taskID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate blocked task ids: %w", err)
+	}
+	return out, nil
+}
+
 // ListLabelsByTaskIDs batch-loads labels attached to the given task IDs.
 func (s *Store) ListLabelsByTaskIDs(ctx context.Context, taskIDs []string) (map[string][]sqlcgen.Label, error) {
 	unique := dedupNonEmpty(taskIDs)

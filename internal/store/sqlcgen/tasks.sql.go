@@ -203,7 +203,7 @@ func (q *Queries) DeleteLabel(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected()
 }
 
-const detachTaskLabel = `-- name: DetachTaskLabel :exec
+const detachTaskLabel = `-- name: DetachTaskLabel :execrows
 DELETE FROM task_labels WHERE task_id = ? AND label_id = ?
 `
 
@@ -212,9 +212,12 @@ type DetachTaskLabelParams struct {
 	LabelID string `json:"label_id"`
 }
 
-func (q *Queries) DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams) error {
-	_, err := q.db.ExecContext(ctx, detachTaskLabel, arg.TaskID, arg.LabelID)
-	return err
+func (q *Queries) DetachTaskLabel(ctx context.Context, arg DetachTaskLabelParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, detachTaskLabel, arg.TaskID, arg.LabelID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const getLabelByID = `-- name: GetLabelByID :one

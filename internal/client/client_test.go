@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zwpaper/convene/internal/broker"
 	"github.com/zwpaper/convene/internal/client"
@@ -251,5 +255,176 @@ func TestClientV12Endpoints(t *testing.T) {
 	}
 	if _, err := c.DeleteProject(ctx, proj.Key); err != nil {
 		t.Fatalf("DeleteProject: %v", err)
+	}
+}
+
+func TestClientRestoreTaskMultiPageCursor(t *testing.T) {
+	ts := newTestServer(t)
+	ctx := context.Background()
+
+	var debugBuf bytes.Buffer
+	c := client.New(client.Config{
+		BaseURL:        ts.URL,
+		TailscaleLogin: "alice@example.com",
+		TailscaleName:  "Alice",
+		DebugRequest:   true,
+		DebugWriter:    &debugBuf,
+	})
+
+	proj, _, err := c.CreateProject(ctx, client.CreateProjectInput{Key: "PAG", Name: "Pagination"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Create 205 tasks so TASK-1 (oldest, lowest UUIDv7/created_at) falls onto page 2 of limit=200.
+	for _, batchSize := range []int{100, 100, 5} {
+		inputs := make([]client.CreateTaskInput, batchSize)
+		for i := range inputs {
+			inputs[i] = client.CreateTaskInput{ProjectID: proj.ID, Title: "Paged task"}
+		}
+		res, _, err := c.BulkCreateTasks(ctx, inputs, "")
+		if err != nil {
+			t.Fatalf("BulkCreateTasks(%d): %v", batchSize, err)
+		}
+		for _, r := range res.Results {
+			if !r.OK {
+				t.Fatalf("BulkCreateTasks item failed: %+v", r.Error)
+			}
+		}
+	}
+
+	// Delete TASK-1 (v1 -> v2)
+	deleted, _, err := c.DeleteTask(ctx, "TASK-1", "")
+	if err != nil || deleted.DeletedAt == nil || deleted.Version != 2 {
+		t.Fatalf("DeleteTask(TASK-1) = (%+v, %v)", deleted, err)
+	}
+
+	// RestoreTask without explicit ifMatch must follow next_cursor to page 2 and resolve "v2".
+	debugBuf.Reset()
+	restored, _, err := c.RestoreTask(ctx, "TASK-1", "")
+	if err != nil {
+		t.Fatalf("RestoreTask(TASK-1) = %v\ndebug:\n%s", err, debugBuf.String())
+	}
+	if restored.DeletedAt != nil || restored.Version != 3 || restored.ReadableID != "TASK-1" {
+		t.Fatalf("unexpected restored task: %+v", restored)
+	}
+
+	dbg := debugBuf.String()
+	if strings.Count(dbg, "> POST "+ts.URL+"/api/v1/tasks/query") < 2 || !strings.Contains(dbg, `"cursor":`) {
+		t.Fatalf("expected multi-page query with cursor in debug log:\n%s", dbg)
+	}
+}
+
+func TestClientBulkCompleteTasksConcurrentResolution(t *testing.T) {
+	// 1. Verify concurrency bounded to <= 8, > 1, and order preserved against a delayed mock server.
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var receivedBulkRefs []string
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+
+			ref := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"v1"`)
+			_ = json.NewEncoder(w).Encode(client.Task{
+				ID:         ref,
+				ReadableID: ref,
+				Version:    1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tasks/bulk/complete":
+			var body struct {
+				Items []client.BulkCompleteItem `json:"items"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			results := make([]client.BulkItemResult, len(body.Items))
+			for i, it := range body.Items {
+				receivedBulkRefs = append(receivedBulkRefs, it.Ref+":"+it.IfMatch)
+				results[i] = client.BulkItemResult{
+					Index:  i,
+					OK:     true,
+					Status: http.StatusOK,
+					Task:   &client.Task{ReadableID: it.Ref, Status: "done", Version: 2},
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(client.BulkTaskResponse{Results: results})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	mc := client.New(client.Config{BaseURL: mockSrv.URL})
+	items := make([]client.BulkCompleteItem, 16)
+	for i := range items {
+		items[i] = client.BulkCompleteItem{Ref: fmt.Sprintf("TASK-%d", i+1)}
+	}
+	res, _, err := mc.BulkCompleteTasks(context.Background(), items)
+	if err != nil {
+		t.Fatalf("BulkCompleteTasks mock: %v", err)
+	}
+	if len(res.Results) != 16 {
+		t.Fatalf("len(results) = %d, want 16", len(res.Results))
+	}
+	if peak := maxInFlight.Load(); peak < 2 || peak > 8 {
+		t.Fatalf("peak concurrent GETs = %d, want 2..8", peak)
+	}
+	for i := range items {
+		want := fmt.Sprintf("TASK-%d:\"v1\"", i+1)
+		if receivedBulkRefs[i] != want {
+			t.Fatalf("receivedBulkRefs[%d] = %q, want %q", i, receivedBulkRefs[i], want)
+		}
+	}
+
+	// 2. Verify against real server with mixed explicit/omitted if_match.
+	ts := newTestServer(t)
+	ctx := context.Background()
+	c := client.New(client.Config{
+		BaseURL:        ts.URL,
+		TailscaleLogin: "alice@example.com",
+		TailscaleName:  "Alice",
+	})
+	proj, _, err := c.CreateProject(ctx, client.CreateProjectInput{Key: "BC", Name: "BulkComplete"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	inputs := make([]client.CreateTaskInput, 10)
+	for i := range inputs {
+		inputs[i] = client.CreateTaskInput{ProjectID: proj.ID, Title: fmt.Sprintf("Item %d", i+1)}
+	}
+	created, _, err := c.BulkCreateTasks(ctx, inputs, "")
+	if err != nil {
+		t.Fatalf("BulkCreateTasks: %v", err)
+	}
+	bulkItems := make([]client.BulkCompleteItem, 10)
+	for i, r := range created.Results {
+		if i == 0 {
+			bulkItems[i] = client.BulkCompleteItem{Ref: r.Task.ReadableID, IfMatch: "v1"}
+		} else {
+			bulkItems[i] = client.BulkCompleteItem{Ref: r.Task.ReadableID}
+		}
+	}
+	comp, _, err := c.BulkCompleteTasks(ctx, bulkItems)
+	if err != nil {
+		t.Fatalf("BulkCompleteTasks real: %v", err)
+	}
+	for i, r := range comp.Results {
+		if !r.OK || r.Task.ReadableID != bulkItems[i].Ref || r.Task.Status != "done" {
+			t.Fatalf("comp.Results[%d] = %+v", i, r)
+		}
 	}
 }
