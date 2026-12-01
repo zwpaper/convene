@@ -1,0 +1,13 @@
+# SQLite database and WAL sidecar files
+*.db
+*.db-wal
+*.db-shm
+
+# Compiled binary
+/convened
+
+# Build output
+/bin/
+
+# macOS
+.DS_Store

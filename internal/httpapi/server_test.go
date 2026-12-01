@@ -1,0 +1,732 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zwpaper/convene/internal/broker"
+	"github.com/zwpaper/convene/internal/httpapi"
+	"github.com/zwpaper/convene/internal/identity"
+	"github.com/zwpaper/convene/internal/service"
+	"github.com/zwpaper/convene/internal/store"
+)
+
+type testEnv struct {
+	t      *testing.T
+	store  *store.Store
+	broker *broker.Broker
+	svc    *service.Service
+	server *httptest.Server
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "e2e.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("store.Migrate: %v", err)
+	}
+
+	brk := broker.New()
+	svc := service.New(st, brk)
+	api := httpapi.NewServer(st, svc, identity.Config{
+		Tailscale: true,
+	})
+	ts := httptest.NewServer(api)
+
+	t.Cleanup(func() {
+		ts.Close()
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	return &testEnv{
+		t:      t,
+		store:  st,
+		broker: brk,
+		svc:    svc,
+		server: ts,
+	}
+}
+
+type actorHeaders struct {
+	Login   string
+	Name    string
+	Profile string
+	Avatar  string
+}
+
+func (e *testEnv) do(method, path string, actor *actorHeaders, body any, extraHeaders map[string]string) *http.Response {
+	e.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		switch v := body.(type) {
+		case string:
+			reader = strings.NewReader(v)
+		case []byte:
+			reader = bytes.NewReader(v)
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				e.t.Fatalf("marshal body: %v", err)
+			}
+			reader = bytes.NewReader(raw)
+		}
+	}
+
+	req, err := http.NewRequest(method, e.server.URL+path, reader)
+	if err != nil {
+		e.t.Fatalf("NewRequest(%s, %s): %v", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if actor != nil {
+		req.Header.Set("Tailscale-User-Login", actor.Login)
+		if actor.Name != "" {
+			req.Header.Set("Tailscale-User-Name", actor.Name)
+		}
+		if actor.Profile != "" {
+			req.Header.Set("X-Actor-Profile", actor.Profile)
+		}
+		if actor.Avatar != "" {
+			req.Header.Set("Tailscale-User-Profile-Pic", actor.Avatar)
+		}
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("Do(%s, %s): %v", method, path, err)
+	}
+	return resp
+}
+
+func decodeBody(t *testing.T, resp *http.Response, dst any) []byte {
+	t.Helper()
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if dst != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("unmarshal body (%s): %v", string(raw), err)
+		}
+	}
+	return raw
+}
+
+func TestE2EHealthzAnd2DIdentity(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Unauthenticated /healthz succeeds.
+	resp := env.do(http.MethodGet, "/healthz", nil, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// Unauthenticated /api/v1/me fails closed with 401 RFC 9457 problem+json.
+	unauth := env.do(http.MethodGet, "/api/v1/me", nil, nil, nil)
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth /me status = %d, want 401", unauth.StatusCode)
+	}
+	if ct := unauth.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
+		t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+	}
+	var prob map[string]any
+	decodeBody(t, unauth, &prob)
+	if prob["code"] != "unauthorized" || prob["request_id"] == "" {
+		t.Fatalf("unexpected problem payload: %+v", prob)
+	}
+
+	// Human identity + agent profile share principal, distinct actors, NO "can" field.
+	human := &actorHeaders{Login: "alice@tailnet.ts.net", Name: "Alice", Avatar: "https://example.com/a.png"}
+	agent := &actorHeaders{Login: "alice@tailnet.ts.net", Name: "Alice", Profile: "coder-1"}
+
+	var meHuman, meAgent map[string]any
+	respH := env.do(http.MethodGet, "/api/v1/me", human, nil, nil)
+	if respH.StatusCode != http.StatusOK {
+		t.Fatalf("human /me status = %d", respH.StatusCode)
+	}
+	decodeBody(t, respH, &meHuman)
+	if _, hasCan := meHuman["can"]; hasCan {
+		t.Fatalf("/me must NOT include 'can' field")
+	}
+
+	respA := env.do(http.MethodGet, "/api/v1/me", agent, nil, nil)
+	if respA.StatusCode != http.StatusOK {
+		t.Fatalf("agent /me status = %d", respA.StatusCode)
+	}
+	decodeBody(t, respA, &meAgent)
+
+	pH := meHuman["principal"].(map[string]any)
+	aH := meHuman["actor"].(map[string]any)
+	pA := meAgent["principal"].(map[string]any)
+	aA := meAgent["actor"].(map[string]any)
+
+	if pH["id"] != pA["id"] {
+		t.Fatalf("expected shared principal ID, got %v vs %v", pH["id"], pA["id"])
+	}
+	if aH["id"] == aA["id"] {
+		t.Fatalf("expected distinct actor IDs")
+	}
+	if aA["handle"] != "alice/coder-1" || aA["display_name"] != "coder-1" {
+		t.Fatalf("unexpected agent actor: %+v", aA)
+	}
+
+	// /api/v1/actors returns both actors.
+	respActors := env.do(http.MethodGet, "/api/v1/actors", human, nil, nil)
+	if respActors.StatusCode != http.StatusOK {
+		t.Fatalf("/actors status = %d", respActors.StatusCode)
+	}
+	var actorsRes struct {
+		Actors []map[string]any `json:"actors"`
+	}
+	decodeBody(t, respActors, &actorsRes)
+	if len(actorsRes.Actors) != 2 {
+		t.Fatalf("expected 2 actors, got %d", len(actorsRes.Actors))
+	}
+}
+
+func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	agent := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "worker"}
+
+	// Fetch actor IDs via /me.
+	var meAlice, meAgent struct {
+		Actor struct {
+			ID string `json:"id"`
+		} `json:"actor"`
+	}
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", alice, nil, nil), &meAlice)
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", agent, nil, nil), &meAgent)
+
+	// Create project.
+	projResp := env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key":         "CONV",
+		"name":        "Convene",
+		"description": "Tracker",
+	}, nil)
+	if projResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project status = %d", projResp.StatusCode)
+	}
+	var proj map[string]any
+	decodeBody(t, projResp, &proj)
+	projID := proj["id"].(string)
+
+	// Duplicate project key -> 409.
+	dupProj := env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key":  "CONV",
+		"name": "Dup",
+	}, nil)
+	if dupProj.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate project status = %d, want 409", dupProj.StatusCode)
+	}
+	_ = dupProj.Body.Close()
+
+	// Create task with spoofed created_by/updated_by/actor_id (server MUST ignore them).
+	createResp := env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id":  projID,
+		"title":       "Build Phase 2",
+		"description": "Implement HTTP API",
+		"priority":    1,
+		"created_by":  "spoofed-actor",
+		"updated_by":  "spoofed-actor",
+		"actor_id":    "spoofed-actor",
+	}, nil)
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task status = %d", createResp.StatusCode)
+	}
+	if etag := createResp.Header.Get("ETag"); etag != `"v1"` {
+		t.Fatalf("create ETag = %q, want \"v1\"", etag)
+	}
+	var task service.TaskView
+	decodeBody(t, createResp, &task)
+	if task.CreatedBy != meAlice.Actor.ID || task.UpdatedBy != meAlice.Actor.ID {
+		t.Fatalf("spoofed actor trusted! created_by=%s updated_by=%s want=%s", task.CreatedBy, task.UpdatedBy, meAlice.Actor.ID)
+	}
+	if task.ReadableID != "TASK-1" {
+		t.Fatalf("readable_id = %q, want TASK-1", task.ReadableID)
+	}
+
+	// Dual ID lookup + If-None-Match -> 304.
+	for _, ref := range []string{task.ID, "TASK-1", "task-1", "%231"} {
+		r304 := env.do(http.MethodGet, "/api/v1/tasks/"+ref, alice, nil, map[string]string{
+			"If-None-Match": `"v1"`,
+		})
+		if r304.StatusCode != http.StatusNotModified {
+			t.Fatalf("GET %s with If-None-Match status = %d, want 304", ref, r304.StatusCode)
+		}
+		_ = r304.Body.Close()
+	}
+
+	// Missing If-Match -> 428 Precondition Required.
+	r428 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+		"title": "No If-Match",
+	}, nil)
+	if r428.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("PATCH without If-Match status = %d, want 428", r428.StatusCode)
+	}
+	_ = r428.Body.Close()
+
+	// Alice advances version to v2 via assign shortcut.
+	rAssign := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/assign", alice, map[string]any{
+		"assignee_id": meAgent.Actor.ID,
+	}, map[string]string{"If-Match": `"v1"`})
+	if rAssign.StatusCode != http.StatusOK {
+		t.Fatalf("assign status = %d", rAssign.StatusCode)
+	}
+	decodeBody(t, rAssign, &task)
+	if task.Version != 2 || task.AssigneeID == nil || *task.AssigneeID != meAgent.Actor.ID {
+		t.Fatalf("unexpected task after assign: %+v", task)
+	}
+
+	// Agent attempts PATCH with stale v1 -> 412 with current snapshot.
+	r412 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+		"status": "in_progress",
+	}, map[string]string{"If-Match": `"v1"`})
+	if r412.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("stale PATCH status = %d, want 412", r412.StatusCode)
+	}
+	var conflictProb httpapi.Problem
+	decodeBody(t, r412, &conflictProb)
+	if conflictProb.Code != "version_conflict" || conflictProb.Current == nil || conflictProb.Current.Version != 2 {
+		t.Fatalf("expected 412 current snapshot v2, got %+v", conflictProb)
+	}
+
+	// Agent self-heals using current.version -> succeeds with v3!
+	rHeal := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+		"status": "in_progress",
+	}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, conflictProb.Current.Version)})
+	if rHeal.StatusCode != http.StatusOK {
+		t.Fatalf("self-heal PATCH status = %d", rHeal.StatusCode)
+	}
+	decodeBody(t, rHeal, &task)
+	if task.Version != 3 || task.Status != "in_progress" {
+		t.Fatalf("unexpected task after heal: %+v", task)
+	}
+
+	// Query assignee_me=true as agent finds TASK-1.
+	rQueryMe := env.do(http.MethodPost, "/api/v1/tasks/query", agent, map[string]any{
+		"assignee_me": true,
+	}, nil)
+	if rQueryMe.StatusCode != http.StatusOK {
+		t.Fatalf("query assignee_me status = %d", rQueryMe.StatusCode)
+	}
+	var qRes service.TaskQueryResult
+	decodeBody(t, rQueryMe, &qRes)
+	if len(qRes.Tasks) != 1 || qRes.Tasks[0].ID != task.ID {
+		t.Fatalf("assignee_me query returned %+v", qRes.Tasks)
+	}
+
+	// Complete & Reopen verify completed_at lifecycle.
+	rComp := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/complete", agent, map[string]any{}, map[string]string{
+		"If-Match": `"v3"`,
+	})
+	if rComp.StatusCode != http.StatusOK {
+		t.Fatalf("complete status = %d", rComp.StatusCode)
+	}
+	decodeBody(t, rComp, &task)
+	if task.Status != "done" || task.CompletedAt == nil || task.Version != 4 {
+		t.Fatalf("unexpected completed task: %+v", task)
+	}
+
+	rReopen := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/reopen", alice, map[string]any{}, map[string]string{
+		"If-Match": `"v4"`,
+	})
+	if rReopen.StatusCode != http.StatusOK {
+		t.Fatalf("reopen status = %d", rReopen.StatusCode)
+	}
+	decodeBody(t, rReopen, &task)
+	if task.Status != "todo" || task.CompletedAt != nil || task.Version != 5 {
+		t.Fatalf("unexpected reopened task: %+v", task)
+	}
+
+	// Unassign via /unassign shortcut.
+	rUnassign := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/unassign", alice, map[string]any{}, map[string]string{
+		"If-Match": `"v5"`,
+	})
+	if rUnassign.StatusCode != http.StatusOK {
+		t.Fatalf("unassign status = %d", rUnassign.StatusCode)
+	}
+	decodeBody(t, rUnassign, &task)
+	if task.AssigneeID != nil || task.Version != 6 {
+		t.Fatalf("unexpected unassigned task: %+v", task)
+	}
+
+	// Soft delete task -> subsequent GET returns 404.
+	rDel := env.do(http.MethodDelete, "/api/v1/tasks/TASK-1", alice, nil, map[string]string{
+		"If-Match": `"v6"`,
+	})
+	if rDel.StatusCode != http.StatusOK {
+		t.Fatalf("delete status = %d", rDel.StatusCode)
+	}
+	_ = rDel.Body.Close()
+
+	rAfterDel := env.do(http.MethodGet, "/api/v1/tasks/TASK-1", alice, nil, nil)
+	if rAfterDel.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET after soft delete = %d, want 404", rAfterDel.StatusCode)
+	}
+	_ = rAfterDel.Body.Close()
+}
+
+func TestE2EIdempotencyKeyAndHashMismatch(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	bob := &actorHeaders{Login: "bob@example.com", Name: "Bob"}
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "IDEM", "name": "Idempotency",
+	}, nil), &proj)
+
+	payload1 := map[string]any{"project_id": proj.ID, "title": "First task"}
+	r1 := env.do(http.MethodPost, "/api/v1/tasks", alice, payload1, map[string]string{
+		"Idempotency-Key": "key-123",
+	})
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("first create status = %d", r1.StatusCode)
+	}
+	var t1 service.TaskView
+	decodeBody(t, r1, &t1)
+
+	// Replay with exact same payload returns same task and does NOT increment task number.
+	r2 := env.do(http.MethodPost, "/api/v1/tasks", alice, payload1, map[string]string{
+		"Idempotency-Key": "key-123",
+	})
+	if r2.StatusCode != http.StatusCreated {
+		t.Fatalf("replay status = %d, want 201", r2.StatusCode)
+	}
+	var t2 service.TaskView
+	decodeBody(t, r2, &t2)
+	if t2.ID != t1.ID || t2.Number != t1.Number {
+		t.Fatalf("replay returned different task: %+v vs %+v", t2, t1)
+	}
+
+	// Reuse same Idempotency-Key with different payload -> 422.
+	payloadDiff := map[string]any{"project_id": proj.ID, "title": "Different task"}
+	r422 := env.do(http.MethodPost, "/api/v1/tasks", alice, payloadDiff, map[string]string{
+		"Idempotency-Key": "key-123",
+	})
+	if r422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("hash mismatch status = %d, want 422", r422.StatusCode)
+	}
+	_ = r422.Body.Close()
+
+	// Different actor using same Idempotency-Key succeeds independently.
+	rBob := env.do(http.MethodPost, "/api/v1/tasks", bob, payloadDiff, map[string]string{
+		"Idempotency-Key": "key-123",
+	})
+	if rBob.StatusCode != http.StatusCreated {
+		t.Fatalf("different actor same key status = %d, want 201", rBob.StatusCode)
+	}
+	var tBob service.TaskView
+	decodeBody(t, rBob, &tBob)
+	if tBob.ID == t1.ID || tBob.Number != t1.Number+1 {
+		t.Fatalf("expected new task for bob, got %+v", tBob)
+	}
+}
+
+func TestE2EDependenciesCycleBlockedAndMoveRebalance(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "DEP", "name": "Deps",
+	}, nil), &proj)
+
+	createTask := func(title string) service.TaskView {
+		var tv service.TaskView
+		r := env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+			"project_id": proj.ID,
+			"title":      title,
+		}, nil)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("createTask(%q) = %d", title, r.StatusCode)
+		}
+		decodeBody(t, r, &tv)
+		return tv
+	}
+
+	tA := createTask("Task A")
+	tB := createTask("Task B")
+	tC := createTask("Task C")
+
+	// A depends on B; B depends on C.
+	rAB := env.do(http.MethodPost, "/api/v1/tasks/"+tA.ReadableID+"/dependencies", alice, map[string]any{
+		"depends_on": tB.ReadableID,
+	}, nil)
+	if rAB.StatusCode != http.StatusCreated {
+		t.Fatalf("add dep A->B status = %d", rAB.StatusCode)
+	}
+	_ = rAB.Body.Close()
+
+	rBC := env.do(http.MethodPost, "/api/v1/tasks/"+tB.ReadableID+"/dependencies", alice, map[string]any{
+		"depends_on": tC.ReadableID,
+	}, nil)
+	if rBC.StatusCode != http.StatusCreated {
+		t.Fatalf("add dep B->C status = %d", rBC.StatusCode)
+	}
+	_ = rBC.Body.Close()
+
+	// Adding C -> A creates cycle -> 422 dependency_cycle.
+	rCycle := env.do(http.MethodPost, "/api/v1/tasks/"+tC.ReadableID+"/dependencies", alice, map[string]any{
+		"depends_on": tA.ReadableID,
+	}, nil)
+	if rCycle.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("cycle status = %d, want 422", rCycle.StatusCode)
+	}
+	var cycleProb httpapi.Problem
+	decodeBody(t, rCycle, &cycleProb)
+	if cycleProb.Code != "dependency_cycle" {
+		t.Fatalf("cycle code = %q, want dependency_cycle", cycleProb.Code)
+	}
+
+	// Query blocked: true returns A and B; blocked: false returns C.
+	var blockedRes, unblockedRes service.TaskQueryResult
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id": proj.ID,
+		"blocked":    true,
+		"sort":       "number:asc",
+	}, nil), &blockedRes)
+	if len(blockedRes.Tasks) != 2 || blockedRes.Tasks[0].ID != tA.ID || blockedRes.Tasks[1].ID != tB.ID {
+		t.Fatalf("unexpected blocked tasks: %+v", blockedRes.Tasks)
+	}
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id": proj.ID,
+		"blocked":    false,
+	}, nil), &unblockedRes)
+	if len(unblockedRes.Tasks) != 1 || unblockedRes.Tasks[0].ID != tC.ID {
+		t.Fatalf("unexpected unblocked tasks: %+v", unblockedRes.Tasks)
+	}
+
+	// Complete C -> B becomes unblocked (only A remains blocked).
+	rCompC := env.do(http.MethodPost, "/api/v1/tasks/"+tC.ReadableID+"/complete", alice, map[string]any{}, map[string]string{
+		"If-Match": `"v1"`,
+	})
+	if rCompC.StatusCode != http.StatusOK {
+		t.Fatalf("complete C status = %d", rCompC.StatusCode)
+	}
+	_ = rCompC.Body.Close()
+
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id": proj.ID,
+		"blocked":    true,
+	}, nil), &blockedRes)
+	if len(blockedRes.Tasks) != 1 || blockedRes.Tasks[0].ID != tA.ID {
+		t.Fatalf("expected only A blocked after C done, got %+v", blockedRes.Tasks)
+	}
+
+	// Test MoveTask fractional indexing + lazy rebalance when spacing < 0.01.
+	// Create two todo tasks: t1 (pos 1.0), t2 (pos 2.0), plus tMove (pos 3.0).
+	t1 := createTask("Order 1")
+	t2 := createTask("Order 2")
+	tMove := createTask("Mover")
+
+	// Repeatedly insert between t1 and the next item (halving 1.0 -> 0.5 -> 0.25 -> ... < 0.01).
+	// Move tMove between t1 and t2, then move t2 between t1 and tMove, etc.
+	verMove := tMove.Version
+	ver2 := t2.Version
+	for i := range 8 {
+		if i%2 == 0 {
+			r := env.do(http.MethodPost, "/api/v1/tasks/"+tMove.ReadableID+"/move", alice, map[string]any{
+				"after": t1.ReadableID,
+			}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, verMove)})
+			if r.StatusCode != http.StatusOK {
+				t.Fatalf("move iter %d status = %d", i, r.StatusCode)
+			}
+			var mv service.TaskView
+			decodeBody(t, r, &mv)
+			verMove = mv.Version
+		} else {
+			r := env.do(http.MethodPost, "/api/v1/tasks/"+t2.ReadableID+"/move", alice, map[string]any{
+				"after": t1.ReadableID,
+			}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, ver2)})
+			if r.StatusCode != http.StatusOK {
+				t.Fatalf("move iter %d status = %d", i, r.StatusCode)
+			}
+			var mv service.TaskView
+			decodeBody(t, r, &mv)
+			ver2 = mv.Version
+		}
+	}
+
+	// Verify positions remain strictly ordered after lazy rebalance.
+	var ordered service.TaskQueryResult
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/query", alice, map[string]any{
+		"project_id": proj.ID,
+		"statuses":   []string{"todo"},
+		"sort":       "position:asc",
+	}, nil), &ordered)
+	for i := 1; i < len(ordered.Tasks); i++ {
+		if ordered.Tasks[i].Position <= ordered.Tasks[i-1].Position {
+			t.Fatalf("positions not strictly increasing after rebalance: %v <= %v",
+				ordered.Tasks[i].Position, ordered.Tasks[i-1].Position)
+		}
+	}
+}
+
+func TestE2ECommentsLabelsExternalRefsAndConcurrentWait(t *testing.T) {
+	env := newTestEnv(t)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	reviewer := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "reviewer"}
+
+	var meReviewer struct {
+		Actor struct {
+			ID string `json:"id"`
+		} `json:"actor"`
+	}
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", reviewer, nil, nil), &meReviewer)
+
+	var proj struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key": "WAIT", "name": "Wait Project",
+	}, nil), &proj)
+
+	var task service.TaskView
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+		"project_id": proj.ID,
+		"title":      "Review PR #42",
+	}, nil), &task)
+
+	// Labels & External Refs + include=...
+	rLbl := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/labels", alice, map[string]any{
+		"labels": []string{"backend", "urgent"},
+	}, nil)
+	if rLbl.StatusCode != http.StatusOK {
+		t.Fatalf("add labels status = %d", rLbl.StatusCode)
+	}
+	_ = rLbl.Body.Close()
+
+	rExt := env.do(http.MethodPost, "/api/v1/external-refs", alice, map[string]any{
+		"entity_type":  "task",
+		"entity_id":    "TASK-1",
+		"provider":     "github",
+		"external_id":  "org/repo#42",
+		"external_url": "https://github.com/org/repo/pull/42",
+		"metadata":     map[string]any{"pr": 42},
+	}, nil)
+	if rExt.StatusCode != http.StatusOK {
+		t.Fatalf("upsert external ref status = %d", rExt.StatusCode)
+	}
+	_ = rExt.Body.Close()
+
+	rLookup := env.do(http.MethodPost, "/api/v1/external-refs/lookup", alice, map[string]any{
+		"provider":    "github",
+		"external_id": "org/repo#42",
+		"entity_type": "task",
+	}, nil)
+	if rLookup.StatusCode != http.StatusOK {
+		t.Fatalf("lookup external ref status = %d", rLookup.StatusCode)
+	}
+	var lookedUp map[string]any
+	decodeBody(t, rLookup, &lookedUp)
+	if lookedUp["entity_id"] != task.ID {
+		t.Fatalf("lookup entity_id = %v, want %s", lookedUp["entity_id"], task.ID)
+	}
+
+	// GET with includes returns labels and external_refs.
+	var enriched service.TaskView
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/tasks/TASK-1?include=labels,external_refs", alice, nil, nil), &enriched)
+	if len(enriched.Labels) != 2 || len(enriched.ExternalRefs) != 1 {
+		t.Fatalf("expected 2 labels and 1 external_ref, got labels=%d refs=%d", len(enriched.Labels), len(enriched.ExternalRefs))
+	}
+
+	// Find latest event ID so /wait sees nothing yet.
+	var evList struct {
+		Events []struct {
+			ID int64 `json:"id"`
+		} `json:"events"`
+	}
+	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/TASK-1/events/query", alice, map[string]any{
+		"after": 0,
+	}, nil), &evList)
+	if len(evList.Events) == 0 {
+		t.Fatal("expected at least 1 event before wait")
+	}
+	lastEventID := evList.Events[len(evList.Events)-1].ID
+
+	// Short /wait timeout returns reason="timeout" and empty events.
+	var timeoutRes service.WaitResult
+	rTimeout := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/wait", alice, map[string]any{
+		"after":      lastEventID,
+		"timeout_ms": 60,
+	}, nil)
+	if rTimeout.StatusCode != http.StatusOK {
+		t.Fatalf("wait timeout status = %d", rTimeout.StatusCode)
+	}
+	decodeBody(t, rTimeout, &timeoutRes)
+	if timeoutRes.Reason != "timeout" || len(timeoutRes.Events) != 0 {
+		t.Fatalf("unexpected wait timeout result: %+v", timeoutRes)
+	}
+
+	// Concurrent /wait wakes immediately when reviewer posts a comment.
+	waitDone := make(chan service.WaitResult, 1)
+	go func() {
+		rWait := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/wait", alice, map[string]any{
+			"after":      lastEventID,
+			"timeout_ms": 5000,
+		}, nil)
+		if rWait.StatusCode != http.StatusOK {
+			t.Errorf("concurrent wait status = %d", rWait.StatusCode)
+			_ = rWait.Body.Close()
+			return
+		}
+		var wr service.WaitResult
+		decodeBody(t, rWait, &wr)
+		waitDone <- wr
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Reviewer posts comment (with spoofed actor_id in body that must be ignored).
+	rComment := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/comments", reviewer, map[string]any{
+		"body":     "Looks good to me!",
+		"actor_id": "evil-spoof",
+	}, nil)
+	if rComment.StatusCode != http.StatusCreated {
+		t.Fatalf("comment status = %d", rComment.StatusCode)
+	}
+	var commentEv map[string]any
+	decodeBody(t, rComment, &commentEv)
+	if commentEv["actor_id"] != meReviewer.Actor.ID {
+		t.Fatalf("comment actor_id = %v, want %s", commentEv["actor_id"], meReviewer.Actor.ID)
+	}
+
+	select {
+	case wr := <-waitDone:
+		if wr.Reason != "event" || len(wr.Events) != 1 || wr.Events[0].Type != "comment.created" {
+			t.Fatalf("unexpected wait wake result: %+v", wr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent /wait to wake on comment")
+	}
+}
