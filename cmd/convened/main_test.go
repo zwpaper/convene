@@ -185,8 +185,8 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 		t.Fatalf("net.Listen: %v", err)
 	}
 	httpSrv := newHTTPServer(baseCtx, ln.Addr().String(), api)
-	if httpSrv.WriteTimeout != 0 {
-		t.Fatalf("WriteTimeout = %v, want 0", httpSrv.WriteTimeout)
+	if httpSrv.WriteTimeout != 65*time.Second {
+		t.Fatalf("WriteTimeout = %v, want 65s", httpSrv.WriteTimeout)
 	}
 	if httpSrv.ReadTimeout != 30*time.Second || httpSrv.ReadHeaderTimeout != 10*time.Second || httpSrv.IdleTimeout != 120*time.Second {
 		t.Fatalf("unexpected timeouts: %+v", httpSrv)

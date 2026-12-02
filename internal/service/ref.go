@@ -21,13 +21,15 @@ type Service struct {
 	store      *store.Store
 	broker     *broker.Broker
 	shutdownCh <-chan struct{}
+	waitSem    chan struct{}
 }
 
 // New creates a new Service.
 func New(s *store.Store, b *broker.Broker) *Service {
 	return &Service{
-		store:  s,
-		broker: b,
+		store:   s,
+		broker:  b,
+		waitSem: make(chan struct{}, maxConcurrentWaiters),
 	}
 }
 
@@ -38,6 +40,7 @@ func NewWithShutdown(s *store.Store, b *broker.Broker, shutdownCh <-chan struct{
 		store:      s,
 		broker:     b,
 		shutdownCh: shutdownCh,
+		waitSem:    make(chan struct{}, maxConcurrentWaiters),
 	}
 }
 

@@ -14,6 +14,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	defaultRequestTimeout = 30 * time.Second
+	defaultWaitTimeout    = 30 * time.Second
+	maxWaitTimeout        = 60 * time.Second
+	waitTimeoutGrace      = 15 * time.Second
+	maxRestoreScanPages   = 100
 )
 
 // Config configures a Convene HTTP API client.
@@ -351,6 +360,12 @@ type UpsertExternalRefInput struct {
 }
 
 func (c *Client) DoJSON(ctx context.Context, method, path string, body any, headers map[string]string) (RawResponse, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+		defer cancel()
+	}
+
 	var bodyBytes []byte
 	if body != nil {
 		switch v := body.(type) {
@@ -726,8 +741,12 @@ func (c *Client) RestoreTask(ctx context.Context, ref, explicitIfMatch string) (
 	if ifMatch == "" {
 		trimmed := strings.TrimSpace(ref)
 		cursor := ""
-		for {
-			res, _, err := c.QueryTasks(ctx, TaskQueryInput{
+		seenCursors := map[string]struct{}{}
+		for page := 0; ; page++ {
+			if page >= maxRestoreScanPages {
+				return Task{}, RawResponse{}, fmt.Errorf("restore task %q: exceeded max scan pages (%d) resolving version", ref, maxRestoreScanPages)
+			}
+			res, raw, err := c.QueryTasks(ctx, TaskQueryInput{
 				IncludeDeleted:  true,
 				IncludeClosed:   true,
 				IncludeDeferred: true,
@@ -735,7 +754,7 @@ func (c *Client) RestoreTask(ctx context.Context, ref, explicitIfMatch string) (
 				Cursor:          cursor,
 			})
 			if err != nil {
-				break
+				return Task{}, raw, err
 			}
 			for _, t := range res.Tasks {
 				if t.ID == trimmed || strings.EqualFold(t.ReadableID, trimmed) || "#"+strconv.FormatInt(t.Number, 10) == trimmed {
@@ -746,6 +765,10 @@ func (c *Client) RestoreTask(ctx context.Context, ref, explicitIfMatch string) (
 			if ifMatch != "" || !res.HasMore || res.NextCursor == "" {
 				break
 			}
+			if _, seen := seenCursors[res.NextCursor]; seen {
+				return Task{}, RawResponse{}, fmt.Errorf("restore task %q: repeated pagination cursor %q", ref, res.NextCursor)
+			}
+			seenCursors[res.NextCursor] = struct{}{}
 			cursor = res.NextCursor
 		}
 	}
@@ -931,6 +954,24 @@ func (c *Client) QueryTaskEvents(ctx context.Context, ref string, after int64, c
 }
 
 func (c *Client) WaitTaskEvents(ctx context.Context, ref string, after int64, timeoutMS *int64) (WaitResult, RawResponse, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := defaultWaitTimeout + waitTimeoutGrace
+		if timeoutMS != nil {
+			if *timeoutMS <= 0 {
+				timeout = defaultRequestTimeout
+			} else {
+				effective := time.Duration(*timeoutMS) * time.Millisecond
+				if effective > maxWaitTimeout {
+					effective = maxWaitTimeout
+				}
+				timeout = effective + waitTimeoutGrace
+			}
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
 	req := map[string]any{
 		"after": after,
 	}

@@ -180,10 +180,58 @@ export function useTaskEvents(ref: string | null | undefined) {
   });
 }
 
+function jitteredDelay(baseMs: number): number {
+  return Math.min(15_000, Math.round(baseMs * (0.75 + Math.random() * 0.5)));
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitUntilVisible(signal: AbortSignal): Promise<void> {
+  if (
+    typeof document === 'undefined' ||
+    !document.hidden ||
+    signal.aborted
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Runs an abortable POST /api/v1/tasks/{ref}/wait loop starting from `lastEventId`
  * while the Task Detail Inspector is open. Updates events and invalidates the task
- * whenever new events arrive; backs off on 503 shutting_down or network errors.
+ * whenever new events arrive; backs off on 503 shutting_down / too_many_waiters or network errors.
  */
 export function useTaskWait(
   ref: string | null | undefined,
@@ -209,6 +257,11 @@ export function useTaskWait(
     async function loop() {
       let backoffMs = 500;
       while (active && !controller.signal.aborted) {
+        if (typeof document !== 'undefined' && document.hidden) {
+          await waitUntilVisible(controller.signal);
+          if (!active || controller.signal.aborted) break;
+        }
+
         try {
           const res = await api.waitTaskEvents(
             ref!,
@@ -216,14 +269,25 @@ export function useTaskWait(
             25_000,
             controller.signal
           );
-          backoffMs = 500;
           if (!active || controller.signal.aborted) break;
 
-          if (res.reason === 'event' && res.events.length > 0) {
-            const maxId = res.events[res.events.length - 1].id;
-            if (maxId > afterRef.current) {
-              afterRef.current = maxId;
+          if (res.reason === 'event') {
+            const maxId =
+              res.events.length > 0
+                ? res.events.reduce(
+                    (max, ev) => (ev.id > max ? ev.id : max),
+                    0
+                  )
+                : 0;
+            if (res.events.length === 0 || maxId <= afterRef.current) {
+              const waitMs = jitteredDelay(backoffMs);
+              backoffMs = Math.min(backoffMs * 2, 15_000);
+              await sleep(waitMs, controller.signal);
+              continue;
             }
+
+            backoffMs = 500;
+            afterRef.current = maxId;
             qc.setQueryData<EventView[]>(
               queryKeys.taskEvents(ref!),
               (prev) => {
@@ -241,17 +305,23 @@ export function useTaskWait(
               qc.invalidateQueries({ queryKey: queryKeys.taskDetail(ref!) });
               qc.invalidateQueries({ queryKey: queryKeys.tasksAllLists });
             }
+          } else {
+            backoffMs = 500;
           }
         } catch (err) {
           if (!active || controller.signal.aborted) break;
           if (err instanceof DOMException && err.name === 'AbortError') break;
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            break;
+          }
 
-          const waitMs =
+          const baseWaitMs =
             err instanceof ApiError && err.status === 503
               ? Math.max(2000, backoffMs)
               : backoffMs;
-          backoffMs = Math.min(backoffMs * 2, 10_000);
-          await new Promise((r) => setTimeout(r, waitMs));
+          const waitMs = jitteredDelay(baseWaitMs);
+          backoffMs = Math.min(backoffMs * 2, 15_000);
+          await sleep(waitMs, controller.signal);
         }
       }
     }

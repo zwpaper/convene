@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -426,5 +427,138 @@ func TestClientBulkCompleteTasksConcurrentResolution(t *testing.T) {
 		if !r.OK || r.Task.ReadableID != bulkItems[i].Ref || r.Task.Status != "done" {
 			t.Fatalf("comp.Results[%d] = %+v", i, r)
 		}
+	}
+}
+
+func TestClientRestoreTaskRepeatedCursorGuard(t *testing.T) {
+	var queryCalls atomic.Int32
+	var restoreCalled atomic.Bool
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tasks/query":
+			n := queryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			cursor := "cursor-loop"
+			if n == 1 {
+				cursor = "cursor-1"
+			}
+			_ = json.NewEncoder(w).Encode(client.TaskQueryResult{
+				Tasks:      []client.Task{{ID: fmt.Sprintf("other-%d", n), ReadableID: fmt.Sprintf("TASK-%d", 900+n), Version: 1}},
+				HasMore:    true,
+				NextCursor: cursor,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/restore"):
+			restoreCalled.Store(true)
+			http.Error(w, "should not call restore", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	c := client.New(client.Config{BaseURL: mockSrv.URL})
+	_, _, err := c.RestoreTask(context.Background(), "TASK-1", "")
+	if err == nil {
+		t.Fatal("expected error on repeated cursor, got nil")
+	}
+	if !strings.Contains(err.Error(), "repeated pagination cursor") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if restoreCalled.Load() {
+		t.Fatal("RestoreTask should not call /restore when cursor guard trips")
+	}
+	if got := queryCalls.Load(); got != 3 {
+		t.Fatalf("queryCalls = %d, want 3 (initial + cursor-1 + repeated cursor-loop)", got)
+	}
+
+	// Also verify QueryTasks error is propagated instead of swallowed.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"code":"internal_error","title":"boom"}`, http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+	ec := client.New(client.Config{BaseURL: errSrv.URL})
+	_, _, err = ec.RestoreTask(context.Background(), "TASK-1", "")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected propagated QueryTasks HTTP 500 error, got %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClientWaitTaskEventsTimeoutBudget(t *testing.T) {
+	var seenRemaining time.Duration
+	var hasDeadline bool
+
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dl, ok := r.Context().Deadline()
+			hasDeadline = ok
+			if ok {
+				seenRemaining = time.Until(dl)
+			}
+			body := `{"reason":"timeout","events":[]}`
+			if r.URL.Path == "/healthz" {
+				body = `{"status":"ok"}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+
+	c := client.New(client.Config{
+		BaseURL:    "http://convene.invalid",
+		HTTPClient: hc,
+	})
+
+	// 1. DoJSON applies 30s default when ctx has no deadline.
+	if _, _, err := c.Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if !hasDeadline || seenRemaining < 28*time.Second || seenRemaining > 31*time.Second {
+		t.Fatalf("Health deadline = (%v, %v), want ~30s", hasDeadline, seenRemaining)
+	}
+
+	// 2. WaitTaskEvents with nil timeout_ms -> 30s + 15s = 45s.
+	if _, _, err := c.WaitTaskEvents(context.Background(), "TASK-1", 0, nil); err != nil {
+		t.Fatalf("WaitTaskEvents(nil): %v", err)
+	}
+	if !hasDeadline || seenRemaining < 43*time.Second || seenRemaining > 46*time.Second {
+		t.Fatalf("WaitTaskEvents(nil) deadline = (%v, %v), want ~45s", hasDeadline, seenRemaining)
+	}
+
+	// 3. WaitTaskEvents with timeout_ms=60000 -> 60s + 15s = 75s.
+	ms60k := int64(60_000)
+	if _, _, err := c.WaitTaskEvents(context.Background(), "TASK-1", 0, &ms60k); err != nil {
+		t.Fatalf("WaitTaskEvents(60000): %v", err)
+	}
+	if !hasDeadline || seenRemaining < 73*time.Second || seenRemaining > 76*time.Second {
+		t.Fatalf("WaitTaskEvents(60000) deadline = (%v, %v), want ~75s", hasDeadline, seenRemaining)
+	}
+
+	// 4. WaitTaskEvents with timeout_ms=0 -> 30s default.
+	ms0 := int64(0)
+	if _, _, err := c.WaitTaskEvents(context.Background(), "TASK-1", 0, &ms0); err != nil {
+		t.Fatalf("WaitTaskEvents(0): %v", err)
+	}
+	if !hasDeadline || seenRemaining < 28*time.Second || seenRemaining > 31*time.Second {
+		t.Fatalf("WaitTaskEvents(0) deadline = (%v, %v), want ~30s", hasDeadline, seenRemaining)
+	}
+
+	// 5. Existing caller deadline is preserved.
+	customCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := c.WaitTaskEvents(customCtx, "TASK-1", 0, &ms60k); err != nil {
+		t.Fatalf("WaitTaskEvents(customCtx): %v", err)
+	}
+	if !hasDeadline || seenRemaining > 6*time.Second {
+		t.Fatalf("WaitTaskEvents(customCtx) deadline = (%v, %v), want <= 5s", hasDeadline, seenRemaining)
 	}
 }

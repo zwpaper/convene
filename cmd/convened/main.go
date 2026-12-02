@@ -201,8 +201,8 @@ func newHTTPServer(baseCtx context.Context, listenAddr string, handler http.Hand
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      65 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		// WriteTimeout intentionally 0 so long-poll /wait up to 60s works cleanly.
 	}
 }
 

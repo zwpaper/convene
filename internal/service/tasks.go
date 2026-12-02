@@ -21,6 +21,7 @@ const (
 	minPositionSpacing     = 0.01
 	defaultWaitTimeout     = 30 * time.Second
 	maxWaitTimeout         = 60 * time.Second
+	maxConcurrentWaiters   = 512
 	defaultEventQueryLimit = 50
 	maxEventQueryLimit     = 200
 )
@@ -2129,6 +2130,15 @@ func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventI
 		timeout = time.Duration(*timeoutMS) * time.Millisecond
 		if timeout > maxWaitTimeout {
 			timeout = maxWaitTimeout
+		}
+	}
+
+	if s.waitSem != nil {
+		select {
+		case s.waitSem <- struct{}{}:
+			defer func() { <-s.waitSem }()
+		default:
+			return WaitResult{}, ErrTooManyWaiters
 		}
 	}
 

@@ -54,12 +54,15 @@ export function CommandPalette({
   }, [open]);
 
   const { data: projects = [] } = useProjects(false);
-  const { data: searchResult } = useTasksQuery({
-    query: debounced || undefined,
-    include_closed: true,
-    include_deferred: true,
-    limit: 8,
-  });
+  const { data: searchResult } = useTasksQuery(
+    {
+      query: debounced || undefined,
+      include_closed: true,
+      include_deferred: true,
+      limit: 8,
+    },
+    { enabled: open }
+  );
 
   const matchingProjects = projects.filter(
     (p) =>

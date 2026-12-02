@@ -55,6 +55,18 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 
+	if errors.Is(err, service.ErrTooManyWaiters) {
+		w.Header().Set("Retry-After", "2")
+		writeProblem(w, r, Problem{
+			Title:  "Service Unavailable",
+			Status: http.StatusServiceUnavailable,
+			Detail: "too many concurrent wait requests",
+			Code:   "too_many_waiters",
+			Hint:   "Too many concurrent wait requests; retry POST /api/v1/tasks/{ref}/wait from your last seen after event ID with backoff.",
+		})
+		return
+	}
+
 	if errors.Is(err, context.Canceled) {
 		return
 	}

@@ -13,6 +13,7 @@ var (
 	ErrDependencyCycle      = errors.New("dependency cycle detected")
 	ErrHierarchyCycle       = errors.New("hierarchy cycle detected")
 	ErrShuttingDown         = errors.New("server shutting down")
+	ErrTooManyWaiters       = errors.New("too many concurrent waiters")
 	ErrPreconditionRequired = errors.New("precondition required")
 	ErrIdempotencyMismatch  = errors.New("idempotency key payload mismatch")
 )
