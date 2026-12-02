@@ -73,10 +73,19 @@ Flags:
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:8080` | HTTP listen address (keep it on loopback). |
+| `--listen` | `127.0.0.1:8080` | HTTP listen address in `--tailscale` mode (keep it on loopback). |
 | `--db` | `./convene.db` | SQLite database file path. |
-| `--tailscale` | `false` | **Required in v1.** Enables Tailscale identity header mode. |
-| `--tailscale-host` | `""` | Optional expected `Host` header; set to pin the Serve hostname. |
+| `--tailscale` | `false` | Enable Tailscale Serve identity header mode (mutually exclusive with `--tsnet`). |
+| `--tailscale-host` | `""` | Optional expected `Host` header in `--tailscale` mode; set to pin the Serve hostname. |
+| `--tsnet` | `false` | Register `convened` directly as an embedded Tailscale node (mutually exclusive with `--tailscale`). |
+| `--tsnet-hostname` | `"convene"` | Hostname of this node on the tailnet (`--tsnet` mode). |
+| `--tsnet-dir` | `""` | Persistent state directory for `tsnet` (empty uses `tsnet` default). |
+| `--tsnet-control-url` | `$TS_CONTROL_URL` | Custom control plane URL (e.g. Headscale). |
+| `--tsnet-auth-key` | `$TS_AUTHKEY` | Optional Tailscale/Headscale auth key. |
+| `--tsnet-https` | `true` | Serve HTTPS on `:443` (with `:80` redirect) when tailnet HTTPS certs are available. |
+| `--tsnet-port` | `80` | HTTP port in `--tsnet` mode when HTTPS is disabled or unavailable. |
+| `--tsnet-ephemeral` | `false` | Register as an ephemeral tailnet node. |
+| `--tsnet-verbose` | `false` | Enable verbose `tsnet` logging. |
 | `--idempotency-ttl` | `168h` (7 days) | Retention TTL for stored idempotency keys; `0` disables pruning. |
 
 ### Back up the database
@@ -106,6 +115,39 @@ tailscale serve --bg 8080
 
 If Serve assigns a stable hostname, start `convened` with `--tailscale-host <host>.<tailnet>.ts.net`
 so requests with an unexpected `Host` are rejected.
+
+### Running as an Embedded Tailscale Node (`--tsnet`)
+
+Instead of running a separate `tailscaled` + `tailscale serve` proxy, `convened` can join your
+tailnet directly as an embedded `tsnet` node and authenticate peers via `WhoIs` over WireGuard
+(ignoring any spoofed `Tailscale-User-*` HTTP headers, while still honoring `X-Actor-Profile` for
+2D agent identities):
+
+**Tailscale SaaS (automatic HTTPS on `:443` + `:80` -> `https://` redirect when tailnet HTTPS is enabled):**
+
+```bash
+./convened \
+  --tsnet \
+  --tsnet-hostname convene \
+  --tsnet-dir ./tsnet-state \
+  --db ./convene.db
+# On first start without --tsnet-auth-key, open the printed Tailscale login URL.
+# Reachable at https://convene.<tailnet>.ts.net
+```
+
+**Headscale / custom control plane (HTTP or TLS depending on server capabilities):**
+
+```bash
+./convened \
+  --tsnet \
+  --tsnet-hostname convene \
+  --tsnet-dir ./tsnet-state \
+  --tsnet-control-url https://hs.ikw.app \
+  --tsnet-auth-key "$TS_AUTHKEY" \
+  --tsnet-https=false \
+  --tsnet-port 80 \
+  --db ./convene.db
+```
 
 ## Quick walkthrough
 

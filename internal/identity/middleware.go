@@ -17,20 +17,35 @@ import (
 
 const tailscaleSource = "tailscale"
 
+// WhoIsIdentity holds the peer identity returned by a Tailscale WhoIs lookup.
+type WhoIsIdentity struct {
+	LoginName     string
+	DisplayName   string
+	ProfilePicURL string
+	IsTagged      bool
+}
+
+// WhoIsFunc resolves the Tailscale peer identity for an incoming remote address.
+type WhoIsFunc func(ctx context.Context, remoteAddr string) (*WhoIsIdentity, error)
+
 // Config configures the identity middleware.
 type Config struct {
-	// Tailscale enables Tailscale identity header extraction (required in v1).
+	// Tailscale enables Tailscale identity header extraction (required in v1 when WhoIs is nil).
 	Tailscale bool
 	// TailscaleHost, if non-empty, requires r.Host to match this hostname.
 	TailscaleHost string
 	// AllowAnyRemote disables the loopback-only RemoteAddr check (for tests).
 	AllowAnyRemote bool
+	// WhoIs, when non-nil, authenticates requests via Tailscale WhoIs lookup (embedded tsnet mode)
+	// instead of loopback Tailscale-User-* reverse-proxy headers.
+	WhoIs WhoIsFunc
 	// ErrorHandler optionally overrides error serialization.
 	ErrorHandler func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string)
 }
 
-// Middleware authenticates incoming HTTP requests via Tailscale reverse-proxy headers
-// and resolves/upserts the 2D (Principal, Actor) identity into request context.
+// Middleware authenticates incoming HTTP requests via Tailscale WhoIs (embedded tsnet mode)
+// or Tailscale reverse-proxy headers and resolves/upserts the 2D (Principal, Actor) identity
+// into request context.
 func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 	decoder := mime.WordDecoder{}
 
@@ -41,6 +56,53 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cfg.WhoIs != nil {
+				who, err := cfg.WhoIs(r.Context(), r.RemoteAddr)
+				if err != nil {
+					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "tailscale whois lookup failed")
+					return
+				}
+				if who == nil {
+					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "missing tailscale whois identity")
+					return
+				}
+				if who.IsTagged {
+					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "tagged devices are not permitted")
+					return
+				}
+
+				login := strings.TrimSpace(who.LoginName)
+				if login == "" {
+					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "missing tailscale login name")
+					return
+				}
+
+				profilePtr, ok := parseActorProfile(w, r, writeErr)
+				if !ok {
+					return
+				}
+
+				humanHandle := deriveHumanHandle(login)
+				displayName := strings.TrimSpace(who.DisplayName)
+				if displayName == "" {
+					displayName = humanHandle
+				}
+
+				var avatarURL *string
+				if pic := strings.TrimSpace(who.ProfilePicURL); pic != "" {
+					avatarURL = &pic
+				}
+
+				caller, err := resolveOrUpsertCaller(r.Context(), s, login, humanHandle, displayName, avatarURL, profilePtr)
+				if err != nil {
+					writeErr(w, r, http.StatusInternalServerError, "identity_resolution_failed", "Internal Server Error", "failed to resolve caller identity")
+					return
+				}
+
+				next.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), caller)))
+				return
+			}
+
 			if !cfg.Tailscale {
 				writeErr(w, r, http.StatusUnauthorized, "identity_mode_disabled", "Unauthorized", "tailscale identity mode is not enabled")
 				return
@@ -62,25 +124,12 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 				return
 			}
 
-			var profilePtr *string
-			profileVals := r.Header.Values("X-Actor-Profile")
-			if len(profileVals) > 1 {
-				writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", "multiple X-Actor-Profile headers are not allowed")
+			profilePtr, ok := parseActorProfile(w, r, writeErr)
+			if !ok {
 				return
 			}
-			if len(profileVals) == 1 {
-				if err := ValidateProfile(profileVals[0]); err != nil {
-					writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", err.Error())
-					return
-				}
-				prof := profileVals[0]
-				profilePtr = &prof
-			}
 
-			humanHandle := login
-			if at := strings.IndexByte(login, '@'); at > 0 {
-				humanHandle = login[:at]
-			}
+			humanHandle := deriveHumanHandle(login)
 
 			rawName := r.Header.Get("Tailscale-User-Name")
 			displayName := decodeHeaderWord(&decoder, rawName)
@@ -102,6 +151,34 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), caller)))
 		})
 	}
+}
+
+func parseActorProfile(
+	w http.ResponseWriter,
+	r *http.Request,
+	writeErr func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string),
+) (*string, bool) {
+	profileVals := r.Header.Values("X-Actor-Profile")
+	if len(profileVals) > 1 {
+		writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", "multiple X-Actor-Profile headers are not allowed")
+		return nil, false
+	}
+	if len(profileVals) == 1 {
+		if err := ValidateProfile(profileVals[0]); err != nil {
+			writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", err.Error())
+			return nil, false
+		}
+		prof := profileVals[0]
+		return &prof, true
+	}
+	return nil, true
+}
+
+func deriveHumanHandle(login string) string {
+	if at := strings.IndexByte(login, '@'); at > 0 {
+		return login[:at]
+	}
+	return login
 }
 
 func resolveOrUpsertCaller(

@@ -2,6 +2,8 @@ package identity_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -274,5 +276,256 @@ func TestIdentityRejections(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("empty profile status = %d, want 400; body=%s", rec.Code, rec.Body.String())
 		}
+	})
+}
+
+func TestWhoIsHumanAnd2DActorAuth(t *testing.T) {
+	s := openTestStore(t)
+
+	var seenRemote string
+	var gotCaller identity.Caller
+	mw := identity.Middleware(s, identity.Config{
+		WhoIs: func(_ context.Context, remoteAddr string) (*identity.WhoIsIdentity, error) {
+			seenRemote = remoteAddr
+			return &identity.WhoIsIdentity{
+				LoginName:     "ada@example.com",
+				DisplayName:   "Ada Lovelace",
+				ProfilePicURL: "https://example.com/ada.png",
+				IsTagged:      false,
+			}, nil
+		},
+	})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := identity.FromContext(r.Context())
+		if !ok {
+			t.Fatal("expected caller in context")
+		}
+		gotCaller = c
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Non-loopback tailnet peer IPv4 must be accepted without AllowAnyRemote.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	req.RemoteAddr = "100.64.0.42:51234"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if seenRemote != "100.64.0.42:51234" {
+		t.Fatalf("seenRemote = %q, want 100.64.0.42:51234", seenRemote)
+	}
+	if gotCaller.Principal.Source != "tailscale" || gotCaller.Principal.Kind != "human" {
+		t.Fatalf("unexpected principal source/kind: %+v", gotCaller.Principal)
+	}
+	if gotCaller.Principal.ExternalID != "ada@example.com" || gotCaller.Principal.Handle != "ada" {
+		t.Fatalf("unexpected principal identity: %+v", gotCaller.Principal)
+	}
+	if gotCaller.Actor.Profile != nil || gotCaller.Actor.Handle != "ada" || gotCaller.Actor.DisplayName != "Ada Lovelace" {
+		t.Fatalf("unexpected human actor: %+v", gotCaller.Actor)
+	}
+	if gotCaller.Actor.AvatarUrl == nil || *gotCaller.Actor.AvatarUrl != "https://example.com/ada.png" {
+		t.Fatalf("unexpected avatar: %v", gotCaller.Actor.AvatarUrl)
+	}
+	humanPrincipalID := gotCaller.Principal.ID
+	humanActorID := gotCaller.Actor.ID
+
+	// Non-loopback tailnet IPv6 + X-Actor-Profile creates 2D agent actor under same principal.
+	reqAgent := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	reqAgent.RemoteAddr = "[fd7a:115c:a1e0::7]:60001"
+	reqAgent.Header.Set("X-Actor-Profile", "claude")
+	recAgent := httptest.NewRecorder()
+	handler.ServeHTTP(recAgent, reqAgent)
+	if recAgent.Code != http.StatusOK {
+		t.Fatalf("agent status = %d, want 200; body=%s", recAgent.Code, recAgent.Body.String())
+	}
+	if seenRemote != "[fd7a:115c:a1e0::7]:60001" {
+		t.Fatalf("seenRemote = %q, want [fd7a:115c:a1e0::7]:60001", seenRemote)
+	}
+	if gotCaller.Principal.ID != humanPrincipalID {
+		t.Fatalf("expected shared principal ID %s, got %s", humanPrincipalID, gotCaller.Principal.ID)
+	}
+	if gotCaller.Actor.ID == humanActorID {
+		t.Fatalf("expected distinct actor ID for agent profile")
+	}
+	if gotCaller.Actor.Profile == nil || *gotCaller.Actor.Profile != "claude" {
+		t.Fatalf("unexpected profile: %v", gotCaller.Actor.Profile)
+	}
+	if gotCaller.Actor.Handle != "ada/claude" || gotCaller.Actor.DisplayName != "claude" {
+		t.Fatalf("unexpected agent actor: %+v", gotCaller.Actor)
+	}
+}
+
+func TestWhoIsIgnoresSpoofedTailscaleHeaders(t *testing.T) {
+	s := openTestStore(t)
+
+	var gotCaller identity.Caller
+	mw := identity.Middleware(s, identity.Config{
+		WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+			return &identity.WhoIsIdentity{
+				LoginName:   "real@example.com",
+				DisplayName: "Real User",
+			}, nil
+		},
+	})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCaller, _ = identity.FromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	req.RemoteAddr = "100.64.0.10:12345"
+	req.Header.Set("Tailscale-User-Login", "evil@example.com")
+	req.Header.Set("Tailscale-User-Name", "Evil Spoofer")
+	req.Header.Set("Tailscale-User-Profile-Pic", "https://evil.example.com/pic.png")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if gotCaller.Principal.ExternalID != "real@example.com" || gotCaller.Principal.Handle != "real" {
+		t.Fatalf("spoofed login leaked into principal: %+v", gotCaller.Principal)
+	}
+	if gotCaller.Principal.DisplayName != "Real User" {
+		t.Fatalf("spoofed display name leaked: %+v", gotCaller.Principal)
+	}
+	if gotCaller.Actor.AvatarUrl != nil {
+		t.Fatalf("spoofed avatar leaked: %v", *gotCaller.Actor.AvatarUrl)
+	}
+}
+
+func TestWhoIsFallbackDisplayNameWhenEmpty(t *testing.T) {
+	s := openTestStore(t)
+
+	var gotCaller identity.Caller
+	mw := identity.Middleware(s, identity.Config{
+		WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+			return &identity.WhoIsIdentity{
+				LoginName: "bob@example.com",
+			}, nil
+		},
+	})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCaller, _ = identity.FromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	req.RemoteAddr = "100.64.0.11:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if gotCaller.Principal.DisplayName != "bob" || gotCaller.Actor.DisplayName != "bob" {
+		t.Fatalf("expected fallback displayName=bob, got principal=%q actor=%q",
+			gotCaller.Principal.DisplayName, gotCaller.Actor.DisplayName)
+	}
+}
+
+func TestWhoIsRejections(t *testing.T) {
+	s := openTestStore(t)
+	nextOK := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	assertProblemCode := func(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("status = %d, want %d; body=%s", rec.Code, wantStatus, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal problem: %v", err)
+		}
+		if body["code"] != wantCode {
+			t.Fatalf("problem code = %v, want %q", body["code"], wantCode)
+		}
+	}
+
+	t.Run("tagged device returns 401", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return &identity.WhoIsIdentity{
+					LoginName: "tagged-node@example.com",
+					IsTagged:  true,
+				}, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = "100.64.0.20:1111"
+		rec := httptest.NewRecorder()
+		mw(nextOK).ServeHTTP(rec, req)
+		assertProblemCode(t, rec, http.StatusUnauthorized, "unauthorized")
+	})
+
+	t.Run("whois error returns 401", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return nil, errors.New("peer not found")
+			},
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = "100.64.0.20:1111"
+		rec := httptest.NewRecorder()
+		mw(nextOK).ServeHTTP(rec, req)
+		assertProblemCode(t, rec, http.StatusUnauthorized, "unauthorized")
+	})
+
+	t.Run("nil whois identity returns 401", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return nil, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = "100.64.0.20:1111"
+		rec := httptest.NewRecorder()
+		mw(nextOK).ServeHTTP(rec, req)
+		assertProblemCode(t, rec, http.StatusUnauthorized, "unauthorized")
+	})
+
+	t.Run("empty login returns 401", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return &identity.WhoIsIdentity{LoginName: "   "}, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = "100.64.0.20:1111"
+		rec := httptest.NewRecorder()
+		mw(nextOK).ServeHTTP(rec, req)
+		assertProblemCode(t, rec, http.StatusUnauthorized, "unauthorized")
+	})
+
+	t.Run("invalid X-Actor-Profile returns 400", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return &identity.WhoIsIdentity{LoginName: "ada@example.com"}, nil
+			},
+		})
+		for _, prof := range []string{"", " ", "bad profile", "bad+profile", strings.Repeat("x", 65)} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+			req.RemoteAddr = "100.64.0.20:1111"
+			req.Header["X-Actor-Profile"] = []string{prof}
+			rec := httptest.NewRecorder()
+			mw(nextOK).ServeHTTP(rec, req)
+			assertProblemCode(t, rec, http.StatusBadRequest, "invalid_actor_profile")
+		}
+	})
+
+	t.Run("multiple X-Actor-Profile headers return 400", func(t *testing.T) {
+		mw := identity.Middleware(s, identity.Config{
+			WhoIs: func(_ context.Context, _ string) (*identity.WhoIsIdentity, error) {
+				return &identity.WhoIsIdentity{LoginName: "ada@example.com"}, nil
+			},
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = "100.64.0.20:1111"
+		req.Header["X-Actor-Profile"] = []string{"planner", "reviewer"}
+		rec := httptest.NewRecorder()
+		mw(nextOK).ServeHTTP(rec, req)
+		assertProblemCode(t, rec, http.StatusBadRequest, "invalid_actor_profile")
 	})
 }

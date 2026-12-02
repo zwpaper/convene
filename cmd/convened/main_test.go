@@ -8,7 +8,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/zwpaper/convene/internal/service"
 	"github.com/zwpaper/convene/internal/store"
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
+	"tailscale.com/ipn/ipnstate"
 )
 
 func TestRunDBBackup(t *testing.T) {
@@ -386,4 +389,106 @@ func TestGracefulShutdownWaitReturns503ShuttingDown(t *testing.T) {
 		t.Fatalf("Shutdown error: %v", err)
 	}
 	connCancel()
+}
+
+func TestServerFlagValidation(t *testing.T) {
+	t.Run("neither tailscale nor tsnet returns exit 2", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := runWithStderr([]string{}, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%s", code, stderr.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "--tailscale") || !strings.Contains(msg, "--tsnet") {
+			t.Fatalf("expected error mentioning both --tailscale and --tsnet, got %q", msg)
+		}
+	})
+
+	t.Run("both tailscale and tsnet returns exit 2", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := runWithStderr([]string{"--tailscale", "--tsnet"}, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%s", code, stderr.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "--tailscale") || !strings.Contains(msg, "--tsnet") {
+			t.Fatalf("expected error mentioning --tailscale and --tsnet, got %q", msg)
+		}
+	})
+
+	t.Run("empty tsnet-hostname returns exit 2", func(t *testing.T) {
+		for _, val := range []string{"", "   "} {
+			var stderr bytes.Buffer
+			code := runWithStderr([]string{"--tsnet", "--tsnet-hostname", val}, &stderr)
+			if code != 2 {
+				t.Fatalf("hostname %q exit code = %d, want 2; stderr=%s", val, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "--tsnet-hostname") {
+				t.Fatalf("expected error mentioning --tsnet-hostname, got %q", stderr.String())
+			}
+		}
+	})
+
+	t.Run("invalid tsnet-port returns exit 2", func(t *testing.T) {
+		for _, port := range []string{"0", "65536", "-1"} {
+			var stderr bytes.Buffer
+			code := runWithStderr([]string{"--tsnet", "--tsnet-port", port}, &stderr)
+			if code != 2 {
+				t.Fatalf("port %s exit code = %d, want 2; stderr=%s", port, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "--tsnet-port") {
+				t.Fatalf("expected error mentioning --tsnet-port, got %q", stderr.String())
+			}
+		}
+	})
+}
+
+func TestHTTPSRedirectHandler(t *testing.T) {
+	status := &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{
+			DNSName: "convene.tailnet.ts.net.",
+		},
+	}
+	h := newHTTPSRedirectHandler(status, []string{"convene.tailnet.ts.net"})
+
+	cases := []struct {
+		name    string
+		host    string
+		uri     string
+		wantLoc string
+	}{
+		{
+			name:    "plain host",
+			host:    "convene.tailnet.ts.net",
+			uri:     "/api/v1/me?foo=bar",
+			wantLoc: "https://convene.tailnet.ts.net/api/v1/me?foo=bar",
+		},
+		{
+			name:    "host with port 80",
+			host:    "convene.tailnet.ts.net:80",
+			uri:     "/healthz",
+			wantLoc: "https://convene.tailnet.ts.net/healthz",
+		},
+		{
+			name:    "empty host falls back to DNSName",
+			host:    "",
+			uri:     "/",
+			wantLoc: "https://convene.tailnet.ts.net/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.uri, nil)
+			req.Host = tc.host
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusMovedPermanently {
+				t.Fatalf("status = %d, want 301", rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != tc.wantLoc {
+				t.Fatalf("Location = %q, want %q", got, tc.wantLoc)
+			}
+		})
+	}
 }
