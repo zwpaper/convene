@@ -1764,3 +1764,161 @@ func TestV12CollaborationTrioCommentsHierarchyAndBulk(t *testing.T) {
 		t.Fatalf("expected task.unblocked on rootA after bulk complete, got %+v", evRoot.Events)
 	}
 }
+
+func newTestEnvWithUI(t *testing.T, uiHandler http.Handler) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "ui.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("store.Migrate: %v", err)
+	}
+
+	brk := broker.New()
+	svc := service.New(st, brk)
+	api := httpapi.NewServerWithUI(st, svc, identity.Config{
+		Tailscale: true,
+	}, uiHandler)
+	ts := httptest.NewServer(api)
+
+	t.Cleanup(func() {
+		ts.Close()
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	return &testEnv{
+		t:      t,
+		store:  st,
+		broker: brk,
+		svc:    svc,
+		server: ts,
+	}
+}
+
+func TestEmbeddedUIAndCSRFSameOriginGuard(t *testing.T) {
+	uiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write([]byte("<!doctype html><html><body>SPA Index</body></html>"))
+	})
+
+	env := newTestEnvWithUI(t, uiHandler)
+	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+
+	// 1. GET / and SPA route /projects/CORE serve the SPA index.html.
+	for _, p := range []string{"/", "/projects/CORE"} {
+		resp := env.do(http.MethodGet, p, nil, nil, nil)
+		body := string(decodeBody(t, resp, nil))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", p, resp.StatusCode)
+		}
+		if !strings.Contains(body, "SPA Index") {
+			t.Fatalf("GET %s body = %q, want SPA Index", p, body)
+		}
+	}
+
+	// 2. /healthz still returns JSON ok.
+	healthResp := env.do(http.MethodGet, "/healthz", nil, nil, nil)
+	if healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200", healthResp.StatusCode)
+	}
+	var healthBody map[string]string
+	decodeBody(t, healthResp, &healthBody)
+	if healthBody["status"] != "ok" {
+		t.Fatalf("/healthz body = %+v, want status=ok", healthBody)
+	}
+
+	// 3. GET /api/v1/nonexistent never falls back to index.html (401 unauth, 404 auth).
+	unauthAPI := env.do(http.MethodGet, "/api/v1/nonexistent", nil, nil, nil)
+	if unauthAPI.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/v1/nonexistent status = %d, want 401", unauthAPI.StatusCode)
+	}
+	_ = unauthAPI.Body.Close()
+
+	authAPI := env.do(http.MethodGet, "/api/v1/nonexistent", alice, nil, nil)
+	authBody := string(decodeBody(t, authAPI, nil))
+	if authAPI.StatusCode != http.StatusNotFound {
+		t.Fatalf("auth GET /api/v1/nonexistent status = %d, want 404", authAPI.StatusCode)
+	}
+	if strings.Contains(authBody, "SPA Index") {
+		t.Fatalf("/api/v1/nonexistent must never fall back to SPA index.html")
+	}
+
+	// Seed a project so valid POST /api/v1/tasks succeeds.
+	projResp := env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
+		"key":  "CSRF",
+		"name": "CSRF Test",
+	}, nil)
+	if projResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project status = %d", projResp.StatusCode)
+	}
+	var proj map[string]any
+	decodeBody(t, projResp, &proj)
+	projID := proj["id"].(string)
+
+	// 4. CSRF guard on /api/: cross-site / same-site mutating requests are rejected with 403 cross_site_request.
+	for _, badSite := range []string{"cross-site", "same-site", "Cross-Site"} {
+		resp := env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+			"project_id": projID,
+			"title":      "Blocked",
+		}, map[string]string{"Sec-Fetch-Site": badSite})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site=%q status = %d, want 403", badSite, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
+			t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+		}
+		var prob httpapi.Problem
+		decodeBody(t, resp, &prob)
+		if prob.Code != "cross_site_request" {
+			t.Fatalf("problem code = %q, want cross_site_request", prob.Code)
+		}
+	}
+
+	// Also rejected on PATCH/PUT/DELETE.
+	for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodDelete} {
+		resp := env.do(method, "/api/v1/tasks/TASK-1", alice, nil, map[string]string{"Sec-Fetch-Site": "cross-site"})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s Sec-Fetch-Site=cross-site status = %d, want 403", method, resp.StatusCode)
+		}
+		var prob httpapi.Problem
+		decodeBody(t, resp, &prob)
+		if prob.Code != "cross_site_request" {
+			t.Fatalf("%s problem code = %q, want cross_site_request", method, prob.Code)
+		}
+	}
+
+	// GET with Sec-Fetch-Site: cross-site is allowed (read-only).
+	getCross := env.do(http.MethodGet, "/api/v1/me", alice, nil, map[string]string{"Sec-Fetch-Site": "cross-site"})
+	if getCross.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/me with Sec-Fetch-Site=cross-site status = %d, want 200", getCross.StatusCode)
+	}
+	_ = getCross.Body.Close()
+
+	// 5. Same-origin, none (case-insensitive), and omitted Sec-Fetch-Site all succeed.
+	for i, hdr := range []map[string]string{
+		{"Sec-Fetch-Site": "same-origin"},
+		{"Sec-Fetch-Site": "Same-Origin"},
+		{"Sec-Fetch-Site": "none"},
+		nil,
+	} {
+		resp := env.do(http.MethodPost, "/api/v1/tasks", alice, map[string]any{
+			"project_id": projID,
+			"title":      fmt.Sprintf("Allowed %d", i),
+		}, hdr)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("allowed POST (%v) status = %d, want 201", hdr, resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+	}
+}

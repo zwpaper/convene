@@ -35,30 +35,47 @@ windows, plus `ready`/`parent_task_id`/`top_level_only`).
 
 ## Build
 
+Build the single-binary server (with the Web UI embedded into `convened`) and CLI:
+
 ```bash
+make build
+```
+
+This runs `bun install --frozen-lockfile && bun run build:embed` in `web/` (emitting static assets
+into `internal/webui/dist`), then builds pure-Go (`CGO_ENABLED=0`) `convened` and `convene`
+binaries.
+
+To build only the Go binaries without rebuilding `web/` (for API-only development or fresh
+checkouts without Bun):
+
+```bash
+make build-no-ui
+# or directly:
 CGO_ENABLED=0 go build ./cmd/convened ./cmd/convene
 ```
 
-This produces two binaries: `convened` (the server) and `convene` (an optional CLI for local
-testing and human ergonomics). Requires Go 1.26+. The pure-Go SQLite driver
-(`modernc.org/sqlite`) keeps `CGO_ENABLED=0` builds working.
+Requires Go 1.26+. The pure-Go SQLite driver (`modernc.org/sqlite`) keeps `CGO_ENABLED=0` builds
+working.
 
 ## Web UI (`web/`)
 
-A Vite + React client lives in [`web/`](web/) and talks to `convened` over the same
-Tailscale-authenticated HTTP API. It needs [Bun](https://bun.sh/) and a running server.
+A Vite + React client lives in [`web/`](web/) and is embedded into `convened` when built via
+`make build` (or `cd web && bun run build:embed`). It is served on the same port as `/api/` in
+both `--tsnet` and `--tailscale` modes (disable with `--no-ui`), and protected on mutating API
+requests by a same-origin `Sec-Fetch-Site` CSRF guard.
+
+For local UI iteration without rebuilding the Go binary, run Vite in dev mode with [Bun](https://bun.sh/)
+and a running `convened` server:
 
 ```bash
 cd web
 bun install
 CONVENE_DEV_TAILSCALE_LOGIN=ada@example.com bun run dev   # Vite dev server on :5173
-bun run build                                             # production bundle into web/dist
 ```
 
 The dev server proxies `/api` and `/healthz` to `CONVENE_API_URL` (default
 `http://127.0.0.1:8080`) and injects `CONVENE_DEV_TAILSCALE_LOGIN` as the
-`Tailscale-User-Login` header, so you can iterate without Tailscale Serve. `bun run build`
-emits static assets that any file server can host.
+`Tailscale-User-Login` header, so you can iterate without Tailscale Serve.
 
 ## Run
 
@@ -86,6 +103,7 @@ Flags:
 | `--tsnet-port` | `80` | HTTP port in `--tsnet` mode when HTTPS is disabled or unavailable. |
 | `--tsnet-ephemeral` | `false` | Register as an ephemeral tailnet node. |
 | `--tsnet-verbose` | `false` | Enable verbose `tsnet` logging. |
+| `--no-ui` | `false` | Disable serving the embedded Web UI even when assets are embedded. |
 | `--idempotency-ttl` | `168h` (7 days) | Retention TTL for stored idempotency keys; `0` disables pruning. |
 
 ### Back up the database
@@ -141,12 +159,13 @@ tailnet directly as an embedded `tsnet` node and authenticate peers via `WhoIs` 
 ./convened \
   --tsnet \
   --tsnet-hostname convene \
-  --tsnet-dir ./tsnet-state \
+  --tsnet-dir ./convene-tsnet \
   --tsnet-control-url https://hs.ikw.app \
   --tsnet-auth-key "$TS_AUTHKEY" \
   --tsnet-https=false \
   --tsnet-port 80 \
   --db ./convene.db
+# Open http://convene.tail.ikw.app/ directly in your browser (or https://convene.<tailnet>.ts.net/ on Tailscale SaaS)
 ```
 
 ## Quick walkthrough

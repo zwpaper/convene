@@ -21,6 +21,7 @@ import (
 	"github.com/zwpaper/convene/internal/identity"
 	"github.com/zwpaper/convene/internal/service"
 	"github.com/zwpaper/convene/internal/store"
+	"github.com/zwpaper/convene/internal/webui"
 )
 
 const (
@@ -109,6 +110,7 @@ func runServer(args []string, stderr io.Writer) int {
 		tsnetPort       int
 		tsnetEphemeral  bool
 		tsnetVerbose    bool
+		noUI            bool
 		idempotencyTTL  time.Duration
 	)
 
@@ -127,6 +129,7 @@ func runServer(args []string, stderr io.Writer) int {
 	fs.IntVar(&tsnetPort, "tsnet-port", 80, "HTTP port to listen on in --tsnet mode when HTTPS is disabled or unavailable")
 	fs.BoolVar(&tsnetEphemeral, "tsnet-ephemeral", false, "Register as an ephemeral tailnet node (--tsnet mode)")
 	fs.BoolVar(&tsnetVerbose, "tsnet-verbose", false, "Enable verbose tsnet logging")
+	fs.BoolVar(&noUI, "no-ui", false, "Disable serving the embedded Web UI")
 	fs.DurationVar(&idempotencyTTL, "idempotency-ttl", defaultIdempotencyTTL, "Retention TTL for idempotency keys (0 disables pruning)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -184,26 +187,29 @@ func runServer(args []string, stderr io.Writer) int {
 
 	brk := broker.New()
 	svc := service.NewWithShutdown(st, brk, ctx.Done())
+	uiHandler, webuiEmbedded := resolveWebUI(noUI)
 
 	var exitCode int
 	if tsnetMode {
 		exitCode = runTSNet(ctx, connCtx, connCancel, st, svc, tsnetConfig{
-			Hostname:   tsnetHostname,
-			Dir:        tsnetDir,
-			ControlURL: tsnetControlURL,
-			AuthKey:    tsnetAuthKey,
-			HTTPS:      tsnetHTTPS,
-			Port:       tsnetPort,
-			Ephemeral:  tsnetEphemeral,
-			Verbose:    tsnetVerbose,
-			DBPath:     dbPath,
-			PruneTTL:   idempotencyTTL.String(),
+			Hostname:      tsnetHostname,
+			Dir:           tsnetDir,
+			ControlURL:    tsnetControlURL,
+			AuthKey:       tsnetAuthKey,
+			HTTPS:         tsnetHTTPS,
+			Port:          tsnetPort,
+			Ephemeral:     tsnetEphemeral,
+			Verbose:       tsnetVerbose,
+			DBPath:        dbPath,
+			PruneTTL:      idempotencyTTL.String(),
+			UIHandler:     uiHandler,
+			WebUIEmbedded: webuiEmbedded,
 		})
 	} else {
-		api := httpapi.NewServer(st, svc, identity.Config{
+		api := httpapi.NewServerWithUI(st, svc, identity.Config{
 			Tailscale:     true,
 			TailscaleHost: tailscaleHost,
-		})
+		}, uiHandler)
 
 		httpSrv := newHTTPServer(connCtx, listenAddr, api)
 
@@ -213,6 +219,7 @@ func runServer(args []string, stderr io.Writer) int {
 				"listen", listenAddr,
 				"db", dbPath,
 				"tailscale", true,
+				"webui_embedded", webuiEmbedded,
 				"idempotency_ttl", idempotencyTTL.String(),
 			)
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -243,6 +250,13 @@ func runServer(args []string, stderr io.Writer) int {
 	prunerWG.Wait()
 	slog.Info("convened stopped")
 	return exitCode
+}
+
+func resolveWebUI(noUI bool) (http.Handler, bool) {
+	if noUI {
+		return nil, false
+	}
+	return webui.Handler()
 }
 
 func newHTTPServer(baseCtx context.Context, listenAddr string, handler http.Handler) *http.Server {

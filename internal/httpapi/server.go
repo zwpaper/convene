@@ -35,6 +35,12 @@ type Server struct {
 // NewServer constructs an HTTP API server with healthz unauthenticated and /api/v1/
 // routes protected by identity.Middleware.
 func NewServer(s *store.Store, svc *service.Service, idCfg identity.Config) *Server {
+	return NewServerWithUI(s, svc, idCfg, nil)
+}
+
+// NewServerWithUI constructs an HTTP API server and optionally mounts uiHandler at "/"
+// while keeping /healthz and /api/ precedence.
+func NewServerWithUI(s *store.Store, svc *service.Service, idCfg identity.Config, uiHandler http.Handler) *Server {
 	srv := &Server{
 		store: s,
 		svc:   svc,
@@ -56,10 +62,44 @@ func NewServer(s *store.Store, svc *service.Service, idCfg identity.Config) *Ser
 
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("GET /healthz", srv.handleHealthz)
-	rootMux.Handle("/api/", identity.Middleware(s, idCfg)(captureActorMiddleware(apiMux)))
+	rootMux.Handle("/api/", csrfSameOriginMiddleware(identity.Middleware(s, idCfg)(captureActorMiddleware(apiMux))))
+	if uiHandler != nil {
+		rootMux.Handle("/", uiHandler)
+	}
 
 	srv.handler = requestIDMiddleware(accessLogMiddleware(rootMux))
 	return srv
+}
+
+func csrfSameOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			vals := r.Header.Values("Sec-Fetch-Site")
+			if len(vals) > 1 {
+				writeProblem(w, r, Problem{
+					Title:  "Forbidden",
+					Status: http.StatusForbidden,
+					Detail: "cross-site mutating requests are not allowed",
+					Code:   "cross_site_request",
+				})
+				return
+			}
+			if len(vals) == 1 {
+				site := strings.TrimSpace(vals[0])
+				if site != "" && !strings.EqualFold(site, "same-origin") && !strings.EqualFold(site, "none") {
+					writeProblem(w, r, Problem{
+						Title:  "Forbidden",
+						Status: http.StatusForbidden,
+						Detail: "cross-site mutating requests are not allowed",
+						Code:   "cross_site_request",
+					})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

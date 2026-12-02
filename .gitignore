@@ -12,3 +12,10 @@
 
 # macOS
 .DS_Store
+
+# Embedded Web UI build artifacts (.gitkeep stays tracked for go:embed)
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+
+# Local tsnet state directory
+/convene-tsnet/

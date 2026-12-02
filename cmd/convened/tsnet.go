@@ -21,16 +21,18 @@ import (
 )
 
 type tsnetConfig struct {
-	Hostname   string
-	Dir        string
-	ControlURL string
-	AuthKey    string
-	HTTPS      bool
-	Port       int
-	Ephemeral  bool
-	Verbose    bool
-	DBPath     string
-	PruneTTL   string
+	Hostname      string
+	Dir           string
+	ControlURL    string
+	AuthKey       string
+	HTTPS         bool
+	Port          int
+	Ephemeral     bool
+	Verbose       bool
+	DBPath        string
+	PruneTTL      string
+	UIHandler     http.Handler
+	WebUIEmbedded bool
 }
 
 func runTSNet(
@@ -78,9 +80,9 @@ func runTSNet(
 		return 1
 	}
 
-	api := httpapi.NewServer(st, svc, identity.Config{
+	api := httpapi.NewServerWithUI(st, svc, identity.Config{
 		WhoIs: newTSNetWhoIsFunc(lc),
-	})
+	}, cfg.UIHandler)
 
 	useHTTPS := cfg.HTTPS && status.Self != nil && status.Self.HasCap(tailcfg.CapabilityHTTPS) && len(ts.CertDomains()) > 0
 
@@ -238,6 +240,7 @@ func logTSNetReady(status *ipnstate.Status, ts *tsnet.Server, cfg tsnetConfig, u
 			"http_redirect_port", 80,
 			"urls", urls,
 			"db", cfg.DBPath,
+			"webui_embedded", cfg.WebUIEmbedded,
 			"idempotency_ttl", cfg.PruneTTL,
 		)
 		return
@@ -259,6 +262,7 @@ func logTSNetReady(status *ipnstate.Status, ts *tsnet.Server, cfg tsnetConfig, u
 		"http_port", cfg.Port,
 		"urls", urls,
 		"db", cfg.DBPath,
+		"webui_embedded", cfg.WebUIEmbedded,
 		"idempotency_ttl", cfg.PruneTTL,
 	)
 }

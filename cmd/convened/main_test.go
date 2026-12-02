@@ -492,3 +492,19 @@ func TestHTTPSRedirectHandler(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveWebUIAndNoUIFlag(t *testing.T) {
+	if h, ok := resolveWebUI(true); ok || h != nil {
+		t.Fatalf("resolveWebUI(true) = (%v, %v), want (nil, false)", h, ok)
+	}
+
+	// With --no-ui flag accepted by runWithStderr (still fails flag validation without --tailscale/--tsnet, exit 2).
+	var stderr bytes.Buffer
+	code := runWithStderr([]string{"--no-ui"}, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2", code)
+	}
+	if strings.Contains(stderr.String(), "flag provided but not defined") {
+		t.Fatalf("--no-ui flag not recognized: %s", stderr.String())
+	}
+}

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:embed": "vite build --outDir ../internal/webui/dist --emptyOutDir",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },
