@@ -15,8 +15,6 @@ import (
 	_ "time/tzdata"
 
 	_ "modernc.org/sqlite"
-
-	"github.com/zwpaper/convene/internal/client"
 )
 
 func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
@@ -31,44 +29,45 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		t.Fatalf("/healthz status = %q, want ok", health["status"])
 	}
 
-	// 2. /api/v1/me without Tailscale-User-Login -> 401 RFC 9457
+	// 2. /api/v1/me without X-Actor headers -> 200 default local actor (zero-friction local browser access)
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", nil, nil, nil)
-	assertStatus(t, resp, http.StatusUnauthorized, "GET /api/v1/me without login")
-	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
-		t.Fatalf("401 Content-Type = %q, want application/problem+json", ct)
-	}
-	var prob client.Problem
-	readJSONResp(t, resp, &prob)
-	if prob.Code != "unauthorized" || prob.RequestID == "" {
-		t.Fatalf("unexpected 401 problem: %+v", prob)
+	assertStatus(t, resp, http.StatusOK, "GET /api/v1/me default local actor")
+	var meDefault MeResponse
+	readJSONResp(t, resp, &meDefault)
+	if meDefault.Principal.Source != "local" || meDefault.Principal.Kind != "human" || meDefault.Actor.Handle == "" {
+		t.Fatalf("unexpected default /api/v1/me: %+v", meDefault)
 	}
 
 	// 3. Empty X-Actor-Profile: "" -> 400
+	var prob Problem
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me",
-		&actorCreds{Login: "ada@example.com", Name: "Ada"},
+		&actorCreds{Actor: "ada", Name: "Ada"},
 		nil,
 		map[string]string{"X-Actor-Profile": ""},
 	)
 	assertStatus(t, resp, http.StatusBadRequest, "GET /api/v1/me empty X-Actor-Profile")
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
+		t.Fatalf("400 Content-Type = %q, want application/problem+json", ct)
+	}
 	readJSONResp(t, resp, &prob)
-	if prob.Code != "invalid_actor_profile" {
-		t.Fatalf("empty X-Actor-Profile problem code = %q, want invalid_actor_profile", prob.Code)
+	if prob.Code != "invalid_actor_profile" || prob.RequestID == "" {
+		t.Fatalf("empty X-Actor-Profile problem = %+v, want invalid_actor_profile with request_id", prob)
 	}
 
 	// Invalid X-Actor-Profile values -> 400
 	for _, badProf := range []string{"bad space", "bad+plus", "bad]bracket", strings.Repeat("a", 65)} {
 		resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me",
-			&actorCreds{Login: "ada@example.com", Name: "Ada", Profile: badProf},
+			&actorCreds{Actor: "ada", Name: "Ada", Profile: badProf},
 			nil, nil,
 		)
 		assertStatus(t, resp, http.StatusBadRequest, "invalid X-Actor-Profile "+badProf)
 		_ = resp.Body.Close()
 	}
 
-	// 4. Human (ada@example.com) + 2D Agent (ada@example.com + claude) + Second Human (bob@example.com)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada Lovelace"}
-	adaClaude := &actorCreds{Login: "ada@example.com", Name: "Ada Lovelace", Profile: "claude"}
-	bob := &actorCreds{Login: "bob@example.com", Name: "Bob Builder"}
+	// 4. Human (ada) + 1D Agent (claude via X-Actor-Profile) + Second Human (bob)
+	ada := &actorCreds{Actor: "ada", Name: "Ada Lovelace"}
+	adaClaude := &actorCreds{Actor: "ada", Name: "Ada Lovelace", Profile: "claude"}
+	bob := &actorCreds{Actor: "bob", Name: "Bob Builder"}
 
 	var meAdaRaw, meClaudeRaw, meBobRaw map[string]any
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", ada, nil, nil)
@@ -79,7 +78,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 	}
 
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", adaClaude, nil, nil)
-	assertStatus(t, resp, http.StatusOK, "me ada/claude")
+	assertStatus(t, resp, http.StatusOK, "me claude")
 	readJSONResp(t, resp, &meClaudeRaw)
 
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", bob, nil, nil)
@@ -93,31 +92,54 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 	bobPrincipal := meBobRaw["principal"].(map[string]any)
 	bobActor := meBobRaw["actor"].(map[string]any)
 
-	if adaPrincipal["id"] != claudePrincipal["id"] {
-		t.Fatalf("ada and ada/claude must share principal.id: %v vs %v", adaPrincipal["id"], claudePrincipal["id"])
+	if adaPrincipal["id"] == claudePrincipal["id"] {
+		t.Fatalf("ada and claude must have distinct principal.id in 1D identity: %v", adaPrincipal["id"])
 	}
 	if adaActor["id"] == claudeActor["id"] {
-		t.Fatalf("ada and ada/claude must have distinct actor.id")
+		t.Fatalf("ada and claude must have distinct actor.id")
 	}
-	if claudeActor["handle"] != "ada/claude" || claudeActor["profile"] != "claude" {
+	if claudePrincipal["kind"] != "agent" {
+		t.Fatalf("claude principal.kind = %v, want agent", claudePrincipal["kind"])
+	}
+	if claudeActor["handle"] != "claude" || claudeActor["display_name"] != "claude" || claudeActor["profile"] != nil {
 		t.Fatalf("unexpected claude actor: %+v", claudeActor)
 	}
 	if bobPrincipal["id"] == adaPrincipal["id"] {
 		t.Fatalf("bob and ada must have distinct principals")
 	}
 
-	// GET /api/v1/actors lists all 3 actors
+	// GET /api/v1/actors lists all 4 actors (default + ada + claude + bob)
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/actors", ada, nil, nil)
 	assertStatus(t, resp, http.StatusOK, "GET /api/v1/actors")
 	var actorsRes struct {
-		Actors []client.Actor `json:"actors"`
+		Actors []Actor `json:"actors"`
 	}
 	readJSONResp(t, resp, &actorsRes)
-	if len(actorsRes.Actors) != 3 {
-		t.Fatalf("len(actors) = %d, want 3", len(actorsRes.Actors))
+	if len(actorsRes.Actors) != 4 {
+		t.Fatalf("len(actors) = %d, want 4", len(actorsRes.Actors))
 	}
 
-	// 5. Verify body spoofing of created_by / updated_by / actor_id is ignored.
+	// 5. CSRF cross-site guard returns 403 cross_site_request on mutating /api/ requests.
+	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
+		"key":  "CSRF",
+		"name": "CSRF",
+	}, map[string]string{"Sec-Fetch-Site": "cross-site"})
+	assertStatus(t, resp, http.StatusForbidden, "CSRF cross-site POST")
+	readJSONResp(t, resp, &prob)
+	if prob.Code != "cross_site_request" {
+		t.Fatalf("CSRF problem code = %q, want cross_site_request", prob.Code)
+	}
+
+	// 6. Embedded Web UI GET / serves HTML when built assets exist.
+	resp = doHTTP(t, srv.URL, http.MethodGet, "/", nil, nil, nil)
+	if resp.StatusCode == http.StatusOK {
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Fatalf("GET / Content-Type = %q, want text/html", ct)
+		}
+	}
+	_ = resp.Body.Close()
+
+	// 7. Verify body spoofing of created_by / updated_by / actor_id is ignored.
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key":  "SEC",
 		"name": "Security",
@@ -133,7 +155,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		"actor_id":   adaActor["id"],
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create task with spoofed actor fields")
-	var createdTask client.Task
+	var createdTask Task
 	readJSONResp(t, resp, &createdTask)
 	if createdTask.CreatedBy != bobActor["id"] || createdTask.UpdatedBy != bobActor["id"] {
 		t.Fatalf("spoofed created_by/updated_by leaked: created_by=%s updated_by=%s want=%v",
@@ -143,7 +165,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+createdTask.ReadableID+"/events/query", bob, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "query events for spoof check")
 	var evRes struct {
-		Events []client.Event `json:"events"`
+		Events []Event `json:"events"`
 	}
 	readJSONResp(t, resp, &evRes)
 	if len(evRes.Events) == 0 || evRes.Events[0].ActorID != bobActor["id"] {
@@ -153,7 +175,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 
 func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	// Create project CORE
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
@@ -162,7 +184,7 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 		"description": "Initial core desc",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create CORE")
-	var proj client.Project
+	var proj Project
 	readJSONResp(t, resp, &proj)
 	if proj.Key != "CORE" || proj.Name != "Core Platform" || proj.ArchivedAt != nil {
 		t.Fatalf("unexpected created project: %+v", proj)
@@ -172,7 +194,7 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects/query", ada, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "query projects")
 	var listRes struct {
-		Projects []client.Project `json:"projects"`
+		Projects []Project `json:"projects"`
 	}
 	readJSONResp(t, resp, &listRes)
 	if len(listRes.Projects) != 1 || listRes.Projects[0].ID != proj.ID {
@@ -183,7 +205,7 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 	for _, ref := range []string{proj.ID, "CORE"} {
 		resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/projects/"+ref, ada, nil, nil)
 		assertStatus(t, resp, http.StatusOK, "get project by "+ref)
-		var got client.Project
+		var got Project
 		readJSONResp(t, resp, &got)
 		if got.ID != proj.ID {
 			t.Fatalf("get project(%s) id=%s, want %s", ref, got.ID, proj.ID)
@@ -244,14 +266,14 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 		"title":      "Task inside CORE",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create task in CORE")
-	var task client.Task
+	var task Task
 	readJSONResp(t, resp, &task)
 
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/comments", ada, map[string]any{
 		"body": "Root comment",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "root comment")
-	var rootEv client.Event
+	var rootEv Event
 	readJSONResp(t, resp, &rootEv)
 
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/comments", ada, map[string]any{
@@ -312,7 +334,7 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 
 func TestHTTP_LabelFullLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "LBL", "name": "Labels",
@@ -325,21 +347,21 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 		"name": "bug", "color": "#ff0000",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create label bug")
-	var bugLbl client.Label
+	var bugLbl Label
 	readJSONResp(t, resp, &bugLbl)
 
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/labels", ada, map[string]any{
 		"name": "urgent", "color": "#ff9900",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create label urgent")
-	var urgentLbl client.Label
+	var urgentLbl Label
 	readJSONResp(t, resp, &urgentLbl)
 
 	// List/query labels
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/labels/query", ada, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "query labels")
 	var lblList struct {
-		Labels []client.Label `json:"labels"`
+		Labels []Label `json:"labels"`
 	}
 	readJSONResp(t, resp, &lblList)
 	if len(lblList.Labels) != 2 {
@@ -362,7 +384,7 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 		"project_id": "LBL", "title": "Labelled task",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create task")
-	var task client.Task
+	var task Task
 	readJSONResp(t, resp, &task)
 
 	// Attach with Idempotency-Key
@@ -372,7 +394,7 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 	})
 	assertStatus(t, resp, http.StatusOK, "attach labels")
 	var attachOut struct {
-		Labels []client.Label `json:"labels"`
+		Labels []Label `json:"labels"`
 	}
 	readJSONResp(t, resp, &attachOut)
 	if len(attachOut.Labels) != 2 {
@@ -406,7 +428,7 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+task.ReadableID+"/events/query", ada, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "events after re-attach")
 	var evOut struct {
-		Events []client.Event `json:"events"`
+		Events []Event `json:"events"`
 	}
 	readJSONResp(t, resp, &evOut)
 	labelAddedCount := 0
@@ -494,8 +516,8 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 
 func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
-	adaClaude := &actorCreds{Login: "ada@example.com", Name: "Ada", Profile: "claude"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	adaClaude := &actorCreds{Actor: "ada", Name: "Ada", Profile: "claude"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "CORE", "name": "Core",
@@ -506,10 +528,10 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	// Get ada's actor ID for assign check
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", ada, nil, nil)
 	assertStatus(t, resp, http.StatusOK, "me ada")
-	var meAda client.MeResponse
+	var meAda MeResponse
 	readJSONResp(t, resp, &meAda)
 
-	// Create task with Idempotency-Key by 2D agent ada/claude
+	// Create task with Idempotency-Key by 1D agent claude
 	createPayload := map[string]any{
 		"project_id":  "CORE",
 		"title":       "First task",
@@ -524,13 +546,13 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	if etag := resp.Header.Get("ETag"); etag != `"v1"` {
 		t.Fatalf("ETag = %q, want \"v1\"", etag)
 	}
-	var t1 client.Task
+	var t1 Task
 	readJSONResp(t, resp, &t1)
 	if t1.ReadableID != "TASK-1" || t1.LastEventID <= 0 {
 		t.Fatalf("unexpected TASK-1: %+v", t1)
 	}
-	if t1.CreatedByActor == nil || t1.CreatedByActor.Via == nil || *t1.CreatedByActor.Via != "ada" {
-		t.Fatalf("expected created_by_actor.via='ada', got %+v", t1.CreatedByActor)
+	if t1.CreatedByActor == nil || t1.CreatedByActor.Handle != "claude" || t1.CreatedByActor.Kind != "agent" || t1.CreatedByActor.Profile != nil || t1.CreatedByActor.Via != nil {
+		t.Fatalf("expected 1D claude created_by_actor with profile=nil, via=nil, got %+v", t1.CreatedByActor)
 	}
 
 	// Idempotency replay
@@ -541,7 +563,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	if resp.Header.Get("Idempotency-Replayed") != "true" {
 		t.Fatalf("expected Idempotency-Replayed: true")
 	}
-	var t1Replay client.Task
+	var t1Replay Task
 	readJSONResp(t, resp, &t1Replay)
 	if t1Replay.ID != t1.ID {
 		t.Fatalf("replayed task ID mismatch: %s vs %s", t1Replay.ID, t1.ID)
@@ -561,7 +583,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	for _, ref := range []string{t1.ID, "TASK-1", "#1"} {
 		resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/tasks/"+strings.ReplaceAll(ref, "#", "%23"), ada, nil, nil)
 		assertStatus(t, resp, http.StatusOK, "get by ref "+ref)
-		var got client.Task
+		var got Task
 		readJSONResp(t, resp, &got)
 		if got.ID != t1.ID {
 			t.Fatalf("ref %s resolved to %s, want %s", ref, got.ID, t1.ID)
@@ -623,7 +645,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 		"status": "in_progress",
 	}, map[string]string{"If-Match": `"v1"`})
 	assertStatus(t, resp, http.StatusPreconditionFailed, "PATCH stale If-Match")
-	var prob412 client.Problem
+	var prob412 Problem
 	readJSONResp(t, resp, &prob412)
 	if prob412.Code != "version_conflict" || prob412.Current == nil || prob412.Current.Version != 2 {
 		t.Fatalf("unexpected 412 problem: %+v", prob412)
@@ -685,7 +707,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	assertStatus(t, resp, http.StatusOK, "move TASK-1 to backlog")
 	readJSONResp(t, resp, &t1)
 
-	var anchorA, anchorB client.Task
+	var anchorA, anchorB Task
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 		"project_id": "CORE", "title": "Anchor A", "status": "todo", "position": 1.0,
 	}, nil)
@@ -701,7 +723,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	// Repeatedly insert between anchorA and the current immediate neighbor until spacing < 0.01 triggers rebalance.
 	rightRef := anchorB.ReadableID
 	for i := 0; i < 8; i++ {
-		var mover client.Task
+		var mover Task
 		resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 			"project_id": "CORE", "title": fmt.Sprintf("Mover-%d", i), "status": "todo",
 		}, nil)
@@ -714,7 +736,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 			"before": rightRef,
 		}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, mover.Version)})
 		assertStatus(t, resp, http.StatusOK, "fractional move")
-		var moved client.Task
+		var moved Task
 		readJSONResp(t, resp, &moved)
 		rightRef = moved.ReadableID
 	}
@@ -726,7 +748,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 		"sort":       "position:asc",
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "query rebalanced todo tasks")
-	var todoRes client.TaskQueryResult
+	var todoRes TaskQueryResult
 	readJSONResp(t, resp, &todoRes)
 	if len(todoRes.Tasks) != 10 {
 		t.Fatalf("len(todo) = %d, want 10", len(todoRes.Tasks))
@@ -756,7 +778,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 		"include_deleted": true,
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "query include_deleted")
-	var delQ client.TaskQueryResult
+	var delQ TaskQueryResult
 	readJSONResp(t, resp, &delQ)
 	foundDeleted := false
 	for _, tk := range delQ.Tasks {
@@ -771,7 +793,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/TASK-1/restore", ada, map[string]any{},
 		map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, t1.Version)})
 	assertStatus(t, resp, http.StatusOK, "restore TASK-1")
-	var restored client.Task
+	var restored Task
 	readJSONResp(t, resp, &restored)
 	if restored.DeletedAt != nil {
 		t.Fatalf("expected deleted_at nil after restore, got %v", *restored.DeletedAt)
@@ -787,7 +809,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 		r := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+ref+"/events/query", ada, map[string]any{"limit": 200}, nil)
 		assertStatus(t, r, http.StatusOK, "query events for "+ref)
 		var out struct {
-			Events []client.Event `json:"events"`
+			Events []Event `json:"events"`
 		}
 		readJSONResp(t, r, &out)
 		return len(out.Events)
@@ -797,7 +819,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPatch, "/api/v1/tasks/TASK-1", ada, map[string]any{},
 		map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, t1.Version)})
 	assertStatus(t, resp, http.StatusOK, "no-op PATCH {}")
-	var noopPatched client.Task
+	var noopPatched Task
 	readJSONResp(t, resp, &noopPatched)
 	if noopPatched.Version != t1.Version {
 		t.Fatalf("no-op PATCH {} bumped version from %d to %d", t1.Version, noopPatched.Version)
@@ -817,7 +839,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/TASK-1/complete", ada, map[string]any{},
 		map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, t1.Version)})
 	assertStatus(t, resp, http.StatusOK, "double complete TASK-1")
-	var doubleCompleted client.Task
+	var doubleCompleted Task
 	readJSONResp(t, resp, &doubleCompleted)
 	if doubleCompleted.Version != t1.Version {
 		t.Fatalf("double complete bumped version from %d to %d", t1.Version, doubleCompleted.Version)
@@ -836,7 +858,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/TASK-1/reopen", ada, map[string]any{},
 		map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, t1.Version)})
 	assertStatus(t, resp, http.StatusOK, "double reopen TASK-1")
-	var doubleReopened client.Task
+	var doubleReopened Task
 	readJSONResp(t, resp, &doubleReopened)
 	if doubleReopened.Version != t1.Version {
 		t.Fatalf("double reopen bumped version from %d to %d", t1.Version, doubleReopened.Version)
@@ -848,7 +870,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 
 func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "DEP", "name": "Deps",
@@ -856,7 +878,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 	assertStatus(t, resp, http.StatusCreated, "create DEP")
 	_ = resp.Body.Close()
 
-	var taskA, taskB client.Task
+	var taskA, taskB Task
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 		"project_id": "DEP", "title": "Blocker A",
 	}, nil)
@@ -891,7 +913,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 		"depends_on": taskB.ReadableID,
 	}, nil)
 	assertStatus(t, resp, http.StatusUnprocessableEntity, "cycle A -> B")
-	var prob client.Problem
+	var prob Problem
 	readJSONResp(t, resp, &prob)
 	if prob.Code != "dependency_cycle" {
 		t.Fatalf("cycle problem code = %q, want dependency_cycle", prob.Code)
@@ -908,7 +930,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 	checkSingleResult := func(body map[string]any, wantID, label string) {
 		resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/query", ada, body, nil)
 		assertStatus(t, resp, http.StatusOK, label)
-		var qres client.TaskQueryResult
+		var qres TaskQueryResult
 		readJSONResp(t, resp, &qres)
 		if len(qres.Tasks) != 1 || qres.Tasks[0].ID != wantID {
 			t.Fatalf("%s: got %+v, want single task %s", label, qres.Tasks, wantID)
@@ -931,7 +953,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/tasks/"+taskA.ReadableID+"?include=dependencies", ada, nil, nil)
 	assertStatus(t, resp, http.StatusOK, "get A include=dependencies")
-	var gotA client.Task
+	var gotA Task
 	readJSONResp(t, resp, &gotA)
 	if len(gotA.Dependents) != 1 || gotA.Dependents[0].ID != taskB.ID {
 		t.Fatalf("expected A.Dependents=[B], got %+v", gotA.Dependents)
@@ -944,7 +966,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 		"timeout_ms": 0,
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "wait timeout_ms=0")
-	var pollRes client.WaitResult
+	var pollRes WaitResult
 	readJSONResp(t, resp, &pollRes)
 	if pollRes.Reason != "timeout" || len(pollRes.Events) != 0 {
 		t.Fatalf("unexpected poll-once result: %+v", pollRes)
@@ -954,20 +976,36 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 	}
 
 	// Concurrent /wait on B from last_event_id; complete A -> B wakes with task.unblocked
-	waitDone := make(chan client.WaitResult, 1)
+	waitDone := make(chan WaitResult, 1)
 	waitErr := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		c := client.New(client.Config{
-			BaseURL:        srv.URL,
-			TailscaleLogin: ada.Login,
-			TailscaleName:  ada.Name,
+		body, _ := json.Marshal(map[string]any{
+			"after":      taskB.LastEventID,
+			"timeout_ms": 10000,
 		})
-		tmo := int64(10000)
-		res, _, err := c.WaitTaskEvents(t.Context(), taskB.ReadableID, taskB.LastEventID, &tmo)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/v1/tasks/"+taskB.ReadableID+"/wait", strings.NewReader(string(body)))
 		if err != nil {
+			waitErr <- err
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Actor", ada.Actor)
+		req.Header.Set("X-Actor-Name", ada.Name)
+		resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			waitErr <- fmt.Errorf("wait HTTP %d", resp.StatusCode)
+			return
+		}
+		var res WaitResult
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
 			waitErr <- err
 			return
 		}
@@ -1005,7 +1043,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 
 func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "QRY", "name": "Query",
@@ -1028,7 +1066,7 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 	_ = resp.Body.Close()
 
 	// Create: active task, closed task, deferred task
-	var activeT, closedT, deferredT client.Task
+	var activeT, closedT, deferredT Task
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 		"project_id":  "QRY",
 		"title":       "Active foo-bar a:b",
@@ -1057,7 +1095,7 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 	// Default query {} excludes done/cancelled AND future start_at > now
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/query", ada, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "default query {}")
-	var qres client.TaskQueryResult
+	var qres TaskQueryResult
 	readJSONResp(t, resp, &qres)
 	if len(qres.Tasks) != 1 || qres.Tasks[0].ID != activeT.ID {
 		t.Fatalf("default query {} got %+v, want only activeT", qres.Tasks)
@@ -1100,7 +1138,7 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 	}
 	boundaryMs := boundaryTS.UnixMilli()
 
-	var tzTask client.Task
+	var tzTask Task
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 		"project_id": "QRY",
 		"title":      "TZ Boundary Task",
@@ -1150,7 +1188,7 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 		"statuses": []string{"bogus"},
 	}, nil)
 	assertStatus(t, resp, http.StatusBadRequest, "invalid status in statuses")
-	var badStatusProb client.Problem
+	var badStatusProb Problem
 	readJSONResp(t, resp, &badStatusProb)
 	if badStatusProb.Code != "validation_error" {
 		t.Fatalf("invalid status problem code = %q, want validation_error", badStatusProb.Code)
@@ -1231,8 +1269,8 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 
 func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
-	adaAgent := &actorCreds{Login: "ada@example.com", Name: "Ada", Profile: "claude"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	adaAgent := &actorCreds{Actor: "ada", Name: "Ada", Profile: "claude"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "TRIO", "name": "Trio",
@@ -1241,7 +1279,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 	_ = resp.Body.Close()
 
 	// Subtasks: parent -> child -> grandchild, cycle rejection 422 hierarchy_cycle
-	var parent, child, grandchild client.Task
+	var parent, child, grandchild Task
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
 		"project_id": "TRIO", "title": "Parent",
 	}, nil)
@@ -1265,7 +1303,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 		"parent_task_id": grandchild.ReadableID,
 	}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, parent.Version)})
 	assertStatus(t, resp, http.StatusUnprocessableEntity, "hierarchy cycle")
-	var cycProb client.Problem
+	var cycProb Problem
 	readJSONResp(t, resp, &cycProb)
 	if cycProb.Code != "hierarchy_cycle" {
 		t.Fatalf("hierarchy cycle code = %q, want hierarchy_cycle", cycProb.Code)
@@ -1278,7 +1316,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 		"include":        []string{"subtasks"},
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "top_level_only query")
-	var topRes client.TaskQueryResult
+	var topRes TaskQueryResult
 	readJSONResp(t, resp, &topRes)
 	if len(topRes.Tasks) != 1 || topRes.Tasks[0].ID != parent.ID {
 		t.Fatalf("top_level_only returned %+v, want only Parent", topRes.Tasks)
@@ -1293,10 +1331,10 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 		"Idempotency-Key": "cmt-1",
 	})
 	assertStatus(t, resp, http.StatusCreated, "create root comment")
-	var rootCmt client.Event
+	var rootCmt Event
 	readJSONResp(t, resp, &rootCmt)
-	if rootCmt.Actor == nil || rootCmt.Actor.Via == nil || *rootCmt.Actor.Via != "ada" {
-		t.Fatalf("expected comment inline actor with via=ada, got %+v", rootCmt.Actor)
+	if rootCmt.Actor == nil || rootCmt.Actor.Handle != "claude" || rootCmt.Actor.Kind != "agent" || rootCmt.Actor.Profile != nil || rootCmt.Actor.Via != nil {
+		t.Fatalf("expected comment inline 1D agent actor claude with via=nil, got %+v", rootCmt.Actor)
 	}
 
 	// Replay
@@ -1315,7 +1353,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 		"parent_event_id": rootCmt.ID,
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create threaded reply")
-	var replyCmt client.Event
+	var replyCmt Event
 	readJSONResp(t, resp, &replyCmt)
 	if replyCmt.ParentEventID == nil || *replyCmt.ParentEventID != rootCmt.ID {
 		t.Fatalf("expected parent_event_id=%d, got %v", rootCmt.ID, replyCmt.ParentEventID)
@@ -1340,7 +1378,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/"+parent.ReadableID+"/events/query", ada, map[string]any{}, nil)
 	assertStatus(t, resp, http.StatusOK, "query events timeline")
 	var evOut struct {
-		Events []client.Event `json:"events"`
+		Events []Event `json:"events"`
 	}
 	readJSONResp(t, resp, &evOut)
 	var sawEdited, sawDeleted, sawUpdatedAct, sawDeletedAct bool
@@ -1376,7 +1414,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 		"Idempotency-Key": "bulk-c-1",
 	})
 	assertStatus(t, resp, http.StatusOK, "bulk create")
-	var bulkRes client.BulkTaskResponse
+	var bulkRes BulkTaskResponse
 	readJSONResp(t, resp, &bulkRes)
 	if len(bulkRes.Results) != 2 || !bulkRes.Results[0].OK || !bulkRes.Results[1].OK {
 		t.Fatalf("bulk create unexpected: %+v", bulkRes.Results)
@@ -1448,7 +1486,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 
 func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "REF", "name": "Refs",
@@ -1460,7 +1498,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 		"project_id": "REF", "title": "Ref task",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create task")
-	var task client.Task
+	var task Task
 	readJSONResp(t, resp, &task)
 
 	// Upsert
@@ -1473,7 +1511,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 		"metadata":     map[string]any{"repo": "zealt/todo"},
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "upsert external ref")
-	var ref client.ExternalRef
+	var ref ExternalRef
 	readJSONResp(t, resp, &ref)
 	if ref.EntityID != task.ID || ref.Provider != "github" {
 		t.Fatalf("unexpected ref: %+v", ref)
@@ -1486,7 +1524,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 		"entity_type": "task",
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "lookup external ref")
-	var looked client.ExternalRef
+	var looked ExternalRef
 	readJSONResp(t, resp, &looked)
 	if looked.EntityID != task.ID {
 		t.Fatalf("lookup entity_id=%s, want %s", looked.EntityID, task.ID)
@@ -1499,7 +1537,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 	}, nil)
 	assertStatus(t, resp, http.StatusOK, "query external refs")
 	var listRes struct {
-		ExternalRefs []client.ExternalRef `json:"external_refs"`
+		ExternalRefs []ExternalRef `json:"external_refs"`
 	}
 	readJSONResp(t, resp, &listRes)
 	if len(listRes.ExternalRefs) != 1 {
@@ -1528,7 +1566,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 
 func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Login: "ada@example.com", Name: "Ada"}
+	ada := &actorCreds{Actor: "ada", Name: "Ada"}
 
 	// Seed project + task
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
@@ -1541,15 +1579,15 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 		"project_id": "OPS", "title": "Persistent task",
 	}, nil)
 	assertStatus(t, resp, http.StatusCreated, "create task")
-	var task client.Task
+	var task Task
 	readJSONResp(t, resp, &task)
 
-	// 1. Live `convened db backup --db ... --out ...` while daemon is running
+	// 1. Live `convene db backup --db ... --out ...` while daemon is running
 	backupPath := filepath.Join(t.TempDir(), "backup.db")
-	bakCmd := exec.Command(convenedBin, "db", "backup", "--db", srv.DBPath, "--out", backupPath)
+	bakCmd := exec.Command(conveneBin, "db", "backup", "--db", srv.DBPath, "--out", backupPath)
 	bakOut, err := bakCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("convened db backup failed: %v\n%s", err, string(bakOut))
+		t.Fatalf("convene db backup failed: %v\n%s", err, string(bakOut))
 	}
 
 	bakDB, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro")
@@ -1580,8 +1618,8 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 		})
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/tasks/"+task.ReadableID+"/wait", strings.NewReader(string(reqBody)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Tailscale-User-Login", ada.Login)
-		req.Header.Set("Tailscale-User-Name", ada.Name)
+		req.Header.Set("X-Actor", ada.Actor)
+		req.Header.Set("X-Actor-Name", ada.Name)
 		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 		if err != nil {
 			resCh <- waitHTTPResult{err: err}
@@ -1612,7 +1650,7 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 
 	stopErr := srv.Stop(syscall.SIGTERM)
 	if stopErr != nil {
-		t.Fatalf("convened Stop(SIGTERM) error = %v (want clean exit 0)\nlogs:\n%s", stopErr, srv.Logs())
+		t.Fatalf("convene serve Stop(SIGTERM) error = %v (want clean exit 0)\nlogs:\n%s", stopErr, srv.Logs())
 	}
 
 	select {
@@ -1626,7 +1664,7 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 		if wres.retryAfter != "2" {
 			t.Fatalf("Retry-After = %q, want 2", wres.retryAfter)
 		}
-		var prob client.Problem
+		var prob Problem
 		if err := json.Unmarshal(wres.body, &prob); err != nil {
 			t.Fatalf("decode 503 problem: %v (%s)", err, string(wres.body))
 		}

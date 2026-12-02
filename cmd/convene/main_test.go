@@ -3,77 +3,135 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zwpaper/convene/internal/broker"
 	"github.com/zwpaper/convene/internal/httpapi"
 	"github.com/zwpaper/convene/internal/identity"
 	"github.com/zwpaper/convene/internal/service"
 	"github.com/zwpaper/convene/internal/store"
+	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
 
-func newCLITestServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "cli-e2e.db")
-	st, err := store.Open(ctx, dbPath)
+func TestResolveDBPathDiscovery(t *testing.T) {
+	// 1. Explicit --db wins over everything.
+	got, err := resolveDBPath("/tmp/explicit.db", "/tmp")
+	if err != nil || got != "/tmp/explicit.db" {
+		t.Fatalf("explicit db = (%q, %v), want /tmp/explicit.db", got, err)
+	}
+
+	// 2. CONVENE_DB env var wins when --db is empty.
+	t.Setenv("CONVENE_DB", "/tmp/from-env.db")
+	got, err = resolveDBPath("", "/tmp")
+	if err != nil || got != "/tmp/from-env.db" {
+		t.Fatalf("env db = (%q, %v), want /tmp/from-env.db", got, err)
+	}
+	t.Setenv("CONVENE_DB", "")
+
+	// 3. Walk up parent directories looking for .convene/convene.db.
+	root := t.TempDir()
+	conveneDir := filepath.Join(root, ".convene")
+	if err := os.MkdirAll(conveneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expectedDB := filepath.Join(conveneDir, "convene.db")
+	if err := os.WriteFile(expectedDB, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "a", "b", "c")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveDBPath("", nested)
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("walk-up resolveDBPath err: %v", err)
 	}
-	if err := st.Migrate(ctx); err != nil {
-		_ = st.Close()
-		t.Fatalf("store.Migrate: %v", err)
+	// Resolve symlinks on macOS /var -> /private/var if needed.
+	if filepath.Clean(got) != filepath.Clean(expectedDB) {
+		t.Fatalf("walk-up db = %q, want %q", got, expectedDB)
 	}
-	brk := broker.New()
-	svc := service.New(st, brk)
-	api := httpapi.NewServer(st, svc, identity.Config{Tailscale: true})
-	ts := httptest.NewServer(api)
-	t.Cleanup(func() {
-		ts.Close()
-		_ = st.Close()
-	})
-	return ts
+
+	// 4. Fallback to ~/.convene/convene.db when not found.
+	emptyDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	got, err = resolveDBPath("", emptyDir)
+	if err != nil {
+		t.Fatalf("fallback resolveDBPath err: %v", err)
+	}
+	wantHomeDB := filepath.Join(homeDir, ".convene", "convene.db")
+	if got != wantHomeDB {
+		t.Fatalf("fallback db = %q, want %q", got, wantHomeDB)
+	}
 }
 
-func TestConveneCLIEndToEnd(t *testing.T) {
-	ts := newCLITestServer(t)
+func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
+	workDir := t.TempDir()
 
 	exec := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		full := append([]string{
-			"--url", ts.URL,
-			"--tailscale-login", "alice@example.com",
-			"--tailscale-name", "Alice",
-			"--as", "cli-agent",
+			"--cwd", workDir,
+			"--actor", "alice",
+			"--profile", "cli-agent",
 		}, args...)
 		code := run(full, &out, &errBuf)
 		return code, out.String(), errBuf.String()
 	}
 
-	// health & me & actors
-	if code, out, errStr := exec("health"); code != 0 || strings.TrimSpace(out) != "ok" {
-		t.Fatalf("health: code=%d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("--output", "json", "me"); code != 0 {
-		t.Fatalf("me: code=%d out=%q err=%q", code, out, errStr)
+	// init creates .convene/convene.db and optional project idempotently.
+	if code, out, errStr := exec("init", "--project", "APP", "--name", "App"); code != 0 {
+		t.Fatalf("init: code=%d out=%q err=%q", code, out, errStr)
 	} else {
-		var me map[string]any
-		if err := json.Unmarshal([]byte(out), &me); err != nil {
-			t.Fatalf("me json invalid: %v (%s)", err, out)
+		wantDB := filepath.Join(workDir, ".convene", "convene.db")
+		if strings.TrimSpace(out) != wantDB {
+			t.Fatalf("init out = %q, want %q", strings.TrimSpace(out), wantDB)
 		}
 	}
-	if code, out, errStr := exec("actors"); code != 0 || !strings.Contains(out, "alice/cli-agent") {
+	// Second init is idempotent.
+	if code, out, errStr := exec("init", "--project", "APP", "--name", "App"); code != 0 {
+		t.Fatalf("second init: code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// Discovery from nested subdirectory works without --db.
+	subDir := filepath.Join(workDir, "pkg", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	{
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--cwd", subDir, "--actor", "alice", "--profile", "cli-agent", "--json", "me"}, &out, &errBuf); code != 0 {
+			t.Fatalf("me from subdir: code=%d err=%q", code, errBuf.String())
+		} else {
+			var me struct {
+				Actor     sqlcgen.Actor     `json:"actor"`
+				Principal sqlcgen.Principal `json:"principal"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &me); err != nil {
+				t.Fatalf("me json invalid: %v (%s)", err, out.String())
+			}
+			if me.Principal.Source != "local" || me.Principal.Kind != "agent" || me.Actor.Profile != nil || me.Actor.Handle != "cli-agent" {
+				t.Fatalf("unexpected me: %+v", me)
+			}
+		}
+	}
+
+	if code, out, errStr := exec("actors"); code != 0 || !strings.Contains(out, "cli-agent") {
 		t.Fatalf("actors: code=%d out=%q err=%q", code, out, errStr)
 	}
 
-	// project create|list|get|update
-	if code, _, errStr := exec("project", "create", "--key", "APP", "--name", "App"); code != 0 {
-		t.Fatalf("project create: code=%d err=%q", code, errStr)
-	}
+	// project list|get|update
 	if code, out, _ := exec("project", "list"); code != 0 || !strings.Contains(out, "APP") {
 		t.Fatalf("project list: code=%d out=%q", code, out)
 	}
@@ -84,7 +142,7 @@ func TestConveneCLIEndToEnd(t *testing.T) {
 		t.Fatalf("project update: code=%d out=%q", code, out)
 	}
 
-	// label create|list
+	// label create|list|update|delete
 	if code, _, errStr := exec("label", "create", "--name", "bug", "--color", "#ff0000"); code != 0 {
 		t.Fatalf("label create: code=%d err=%q", code, errStr)
 	}
@@ -92,33 +150,46 @@ func TestConveneCLIEndToEnd(t *testing.T) {
 		t.Fatalf("label list: code=%d out=%q", code, out)
 	}
 
-	// task create with --request and --output json
-	if code, out, errStr := exec("--request", "--output", "json", "task", "create", "--project", "APP", "--title", "First task", "--label", "bug"); code != 0 {
+	// task create with --json
+	if code, out, errStr := exec("--json", "task", "create", "--project", "APP", "--title", "First task", "--label", "bug"); code != 0 {
 		t.Fatalf("task create: code=%d err=%q", code, errStr)
 	} else {
-		if !strings.Contains(errStr, "> POST "+ts.URL+"/api/v1/tasks") {
-			t.Fatalf("expected --request output on stderr, got:\n%s", errStr)
-		}
 		var task map[string]any
 		if err := json.Unmarshal([]byte(out), &task); err != nil || task["readable_id"] != "TASK-1" {
 			t.Fatalf("task create json output unexpected: err=%v out=%s", err, out)
 		}
 	}
 
-	if code, _, errStr := exec("task", "create", "--project", "APP", "--title", "Blocker task"); code != 0 {
+	if code, _, errStr := exec("task", "create", "--project", "APP", "--title", "Blocker task", "--status", "in_progress"); code != 0 {
 		t.Fatalf("task 2 create: code=%d err=%q", code, errStr)
 	}
 
-	// task query, get, patch (interspersed flags), assign --me, unassign, complete, reopen, move
-	if code, out, _ := exec("task", "query", "--project", "APP", "--sort", "number:asc"); code != 0 || !strings.Contains(out, "TASK-1") || !strings.Contains(out, "TASK-2") {
-		t.Fatalf("task query: code=%d out=%q", code, out)
+	// task list alias, shorthand `task 1`, `task --json 1`, `task edit` alias
+	if code, out, _ := exec("task", "list", "--project", "APP", "--sort", "number:asc"); code != 0 || !strings.Contains(out, "TASK-1") || !strings.Contains(out, "TASK-2") {
+		t.Fatalf("task list: code=%d out=%q", code, out)
 	}
-	if code, out, _ := exec("task", "get", "TASK-1", "--include", "labels"); code != 0 || !strings.Contains(out, "labels: bug") {
-		t.Fatalf("task get: code=%d out=%q", code, out)
+	if code, out, errStr := exec("task", "1", "--include", "labels"); code != 0 || !strings.Contains(out, "TASK-1") || !strings.Contains(out, "labels: bug") {
+		t.Fatalf("task 1 shorthand: code=%d out=%q err=%q", code, out, errStr)
 	}
-	if code, out, errStr := exec("task", "patch", "TASK-1", "--title", "Updated first"); code != 0 || !strings.Contains(out, "Updated first") {
-		t.Fatalf("task patch: code=%d out=%q err=%q", code, out, errStr)
+	if code, out, errStr := exec("task", "--json", "1"); code != 0 || !strings.Contains(out, `"readable_id": "TASK-1"`) {
+		t.Fatalf("task --json 1: code=%d out=%q err=%q", code, out, errStr)
 	}
+	if code, out, errStr := exec("task", "edit", "1", "--title", "Updated first"); code != 0 || !strings.Contains(out, "Updated first") {
+		t.Fatalf("task edit: code=%d out=%q err=%q", code, out, errStr)
+	}
+
+	// board command renders grouped Kanban columns
+	if code, out, errStr := exec("board", "--project", "APP"); code != 0 ||
+		!strings.Contains(out, "== Backlog") ||
+		!strings.Contains(out, "== Todo") ||
+		!strings.Contains(out, "== In Progress") ||
+		!strings.Contains(out, "== Done") ||
+		!strings.Contains(out, "Updated first") ||
+		!strings.Contains(out, "Blocker task") {
+		t.Fatalf("board: code=%d err=%q out:\n%s", code, errStr, out)
+	}
+
+	// assign, unassign, complete, reopen, move, delete, restore
 	if code, out, errStr := exec("task", "assign", "TASK-1", "--me"); code != 0 || strings.Contains(out, "assignee=-") {
 		t.Fatalf("task assign: code=%d out=%q err=%q", code, out, errStr)
 	}
@@ -128,6 +199,9 @@ func TestConveneCLIEndToEnd(t *testing.T) {
 	if code, out, errStr := exec("task", "complete", "TASK-1"); code != 0 || !strings.Contains(out, "[done]") {
 		t.Fatalf("task complete: code=%d out=%q err=%q", code, out, errStr)
 	}
+	if code, out, errStr := exec("board", "--project", "APP", "--include-closed"); code != 0 || !strings.Contains(out, "== Done (1) ==") {
+		t.Fatalf("board --include-closed: code=%d err=%q out:\n%s", code, errStr, out)
+	}
 	if code, out, errStr := exec("task", "reopen", "TASK-1"); code != 0 || !strings.Contains(out, "[todo]") {
 		t.Fatalf("task reopen: code=%d out=%q err=%q", code, out, errStr)
 	}
@@ -135,74 +209,39 @@ func TestConveneCLIEndToEnd(t *testing.T) {
 		t.Fatalf("task move: code=%d out=%q err=%q", code, out, errStr)
 	}
 
-	// labels, deps, comments, events, wait
-	if code, out, errStr := exec("task", "label-add", "TASK-1", "urgent"); code != 0 || !strings.Contains(out, "urgent") {
-		t.Fatalf("label-add: code=%d out=%q err=%q", code, out, errStr)
-	}
-	if code, _, errStr := exec("task", "label-rm", "TASK-1", "urgent"); code != 0 {
-		t.Fatalf("label-rm: code=%d err=%q", code, errStr)
-	}
-	if code, _, errStr := exec("task", "dep-add", "TASK-1", "TASK-2"); code != 0 {
-		t.Fatalf("dep-add: code=%d err=%q", code, errStr)
-	}
-	if code, _, errStr := exec("task", "dep-rm", "TASK-1", "TASK-2"); code != 0 {
-		t.Fatalf("dep-rm: code=%d err=%q", code, errStr)
-	}
-	if code, out, errStr := exec("task", "comment", "TASK-1", "--body", "CLI comment"); code != 0 || !strings.Contains(out, "comment.created") {
-		t.Fatalf("comment: code=%d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("--output", "json", "task", "events", "TASK-1", "--after", "0"); code != 0 {
-		t.Fatalf("events: code=%d err=%q", code, errStr)
-	} else {
-		var evRes struct {
-			Events []struct {
-				ID int64 `json:"id"`
-			} `json:"events"`
-		}
-		if err := json.Unmarshal([]byte(out), &evRes); err != nil || len(evRes.Events) == 0 {
-			t.Fatalf("events parse: err=%v out=%s", err, out)
-		}
-		lastID := evRes.Events[len(evRes.Events)-1].ID
-
-		// wait hit -> exit 0
-		if code, _, errStr := exec("task", "wait", "TASK-1", "--after", "0", "--timeout-ms", "0"); code != 0 {
-			t.Fatalf("wait hit exit code = %d, want 0 (err=%q)", code, errStr)
-		}
-		// wait timeout -> exit 2
-		if code, out, errStr := exec("task", "wait", "TASK-1", "--after", itoa64(lastID), "--timeout-ms", "0"); code != 2 || strings.TrimSpace(out) != "timeout" {
-			t.Fatalf("wait timeout = (code=%d, out=%q, err=%q), want code=2", code, out, errStr)
-		}
-	}
-
-	// ref upsert & lookup
-	if code, out, errStr := exec("ref", "upsert", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "github", "--external-id", "org/repo#1"); code != 0 || !strings.Contains(out, "github:org/repo#1") {
-		t.Fatalf("ref upsert: code=%d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("ref", "lookup", "--provider", "github", "--external-id", "org/repo#1"); code != 0 || !strings.Contains(out, "github:org/repo#1") {
-		t.Fatalf("ref lookup: code=%d out=%q err=%q", code, out, errStr)
-	}
-
-	// delete task
+	// delete + restore (auto-resolving version without --if-match)
 	if code, out, errStr := exec("task", "delete", "TASK-2"); code != 0 || !strings.Contains(out, "deleted TASK-2") {
 		t.Fatalf("task delete: code=%d out=%q err=%q", code, out, errStr)
 	}
-}
+	if code, out, errStr := exec("task", "restore", "TASK-2"); code != 0 || !strings.Contains(out, "TASK-2") {
+		t.Fatalf("task restore: code=%d out=%q err=%q", code, out, errStr)
+	}
 
-func itoa64(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+	// db backup
+	backupPath := filepath.Join(t.TempDir(), "backup.db")
+	if code, out, errStr := exec("db", "backup", "--out", backupPath); code != 0 || !strings.Contains(out, backupPath) {
+		t.Fatalf("db backup: code=%d out=%q err=%q", code, out, errStr)
+	}
+	bakDB, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open backup sqlite: %v", err)
+	}
+	defer bakDB.Close()
+	var count int
+	if err := bakDB.QueryRow(`SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("backup task count = %d, err=%v", count, err)
+	}
 }
 
 func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
-	ts := newCLITestServer(t)
+	dbPath := filepath.Join(t.TempDir(), "bool.db")
 
 	exec := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		full := append([]string{
-			"--url", ts.URL,
-			"--tailscale-login", "alice@example.com",
-			"--tailscale-name", "Alice",
-			"--output", "json",
+			"--db", dbPath,
+			"--actor", "alice",
+			"--json",
 		}, args...)
 		code := run(full, &out, &errBuf)
 		return code, out.String(), errBuf.String()
@@ -221,12 +260,10 @@ func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 		t.Fatalf("dep-add: %d %s", code, errStr)
 	}
 
-	// Verify all 5 forms of --blocked: false, true, =false, =true, bare --blocked.
 	for _, tc := range []struct {
-		name     string
-		args     []string
-		wantID   string
-		wantZero bool
+		name   string
+		args   []string
+		wantID string
 	}{
 		{name: "--blocked false", args: []string{"task", "query", "--project", "BOOL", "--blocked", "false"}, wantID: "TASK-1"},
 		{name: "--blocked=false", args: []string{"task", "query", "--project", "BOOL", "--blocked=false"}, wantID: "TASK-1"},
@@ -253,7 +290,6 @@ func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 		})
 	}
 
-	// Verify all 5 forms of --archived on project update without dropping positional "BOOL" or "false".
 	for _, tc := range []struct {
 		name         string
 		args         []string
@@ -284,100 +320,181 @@ func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 	}
 }
 
-func TestConveneCLIV12Commands(t *testing.T) {
-	ts := newCLITestServer(t)
-
-	exec := func(args ...string) (int, string, string) {
-		var out, errBuf bytes.Buffer
-		full := append([]string{
-			"--url", ts.URL,
-			"--tailscale-login", "alice@example.com",
-			"--tailscale-name", "Alice",
-		}, args...)
-		code := run(full, &out, &errBuf)
-		return code, out.String(), errBuf.String()
-	}
-
-	if code, _, errStr := exec("project", "create", "--key", "V12", "--name", "V12"); code != 0 {
-		t.Fatalf("project create: %d %s", code, errStr)
-	}
-	if code, _, errStr := exec("label", "create", "--name", "old"); code != 0 {
-		t.Fatalf("label create: %d %s", code, errStr)
-	}
-	if code, out, errStr := exec("label", "update", "old", "--name", "renamed", "--color", "#112233"); code != 0 || !strings.Contains(out, "renamed") {
-		t.Fatalf("label update: %d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("label", "delete", "renamed"); code != 0 || !strings.Contains(out, "deleted label") {
-		t.Fatalf("label delete: %d out=%q err=%q", code, out, errStr)
-	}
-
-	// Parent & subtask creation + query flags (--parent, --top-level-only, --tz, --include-closed, --include-deferred, --include-deleted, --ready, --include).
-	if code, _, errStr := exec("task", "create", "--project", "V12", "--title", "Parent"); code != 0 {
-		t.Fatalf("create parent: %d %s", code, errStr)
-	}
-	if code, _, errStr := exec("task", "create", "--project", "V12", "--parent", "TASK-1", "--title", "Child"); code != 0 {
-		t.Fatalf("create child: %d %s", code, errStr)
-	}
-	if code, out, errStr := exec("task", "query", "--project", "V12", "--top-level-only", "--tz", "UTC", "--ready", "true", "--include", "subtasks"); code != 0 || !strings.Contains(out, "TASK-1") || strings.Contains(out, "TASK-2") {
-		t.Fatalf("query top-level-only: %d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("task", "query", "--parent", "TASK-1"); code != 0 || !strings.Contains(out, "TASK-2") {
-		t.Fatalf("query --parent: %d out=%q err=%q", code, out, errStr)
-	}
-
-	// Comment reply, edit, delete
-	if code, out, errStr := exec("--output", "json", "task", "comment", "TASK-1", "--body", "Root"); code != 0 {
-		t.Fatalf("comment: %d %s", code, errStr)
-	} else {
-		var ev struct {
-			ID int64 `json:"id"`
-		}
-		_ = json.Unmarshal([]byte(out), &ev)
-		if code, out2, errStr := exec("task", "comment", "TASK-1", "--body", "Reply", "--parent-event-id", itoa64(ev.ID)); code != 0 || !strings.Contains(out2, "comment.created") {
-			t.Fatalf("comment reply: %d out=%q err=%q", code, out2, errStr)
-		}
-		if code, out2, errStr := exec("task", "comment-edit", "TASK-1", itoa64(ev.ID), "--body", "Edited"); code != 0 || !strings.Contains(out2, "Edited") {
-			t.Fatalf("comment-edit: %d out=%q err=%q", code, out2, errStr)
-		}
-		if code, out2, errStr := exec("task", "comment-delete", "TASK-1", itoa64(ev.ID)); code != 0 || !strings.Contains(out2, "deleted comment") {
-			t.Fatalf("comment-delete: %d out=%q err=%q", code, out2, errStr)
+func TestIsLoopbackListenAddr(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"127.0.0.1:8080": true,
+		"[::1]:8080":     true,
+		"localhost:8080": true,
+		":8080":          false,
+		"0.0.0.0:8080":   false,
+		"[::]:8080":      false,
+		"192.168.1.5:80": false,
+	} {
+		if got := isLoopbackListenAddr(addr); got != want {
+			t.Errorf("isLoopbackListenAddr(%q) = %v, want %v", addr, got, want)
 		}
 	}
+}
 
-	// Delete + query --include-deleted + restore
-	if code, _, errStr := exec("task", "delete", "TASK-2"); code != 0 {
-		t.Fatalf("task delete: %d %s", code, errStr)
-	}
-	if code, out, errStr := exec("task", "query", "--project", "V12", "--include-deleted"); code != 0 || !strings.Contains(out, "TASK-2") {
-		t.Fatalf("query --include-deleted: %d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("task", "restore", "TASK-2", "--if-match", "v2"); code != 0 || !strings.Contains(out, "v3") {
-		t.Fatalf("task restore: %d out=%q err=%q", code, out, errStr)
-	}
+func TestStartIdempotencyPruner(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	// Bulk complete
-	if code, out, errStr := exec("task", "bulk-complete", "TASK-1:v1", "TASK-2"); code != 0 || !strings.Contains(out, "ok TASK-1") || !strings.Contains(out, "ok TASK-2") {
-		t.Fatalf("task bulk-complete: %d out=%q err=%q", code, out, errStr)
+	dbPath := filepath.Join(t.TempDir(), "prune.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
 	}
-
-	// Query --include-closed sees completed tasks
-	if code, out, errStr := exec("task", "query", "--project", "V12", "--include-closed"); code != 0 || !strings.Contains(out, "TASK-1") {
-		t.Fatalf("query --include-closed: %d out=%q err=%q", code, out, errStr)
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("store.Migrate: %v", err)
 	}
 
-	// Ref list & delete
-	if code, _, errStr := exec("ref", "upsert", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "gh", "--external-id", "10"); code != 0 {
-		t.Fatalf("ref upsert: %d %s", code, errStr)
-	}
-	if code, out, errStr := exec("ref", "list", "--entity-type", "task", "--entity-id", "TASK-1"); code != 0 || !strings.Contains(out, "gh:10") {
-		t.Fatalf("ref list: %d out=%q err=%q", code, out, errStr)
-	}
-	if code, out, errStr := exec("ref", "delete", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "gh", "--external-id", "10"); code != 0 || !strings.Contains(out, "deleted ref") {
-		t.Fatalf("ref delete: %d out=%q err=%q", code, out, errStr)
+	now := time.Now().UnixMilli()
+	pid, _ := store.NewUUIDv7()
+	aid, _ := store.NewUUIDv7()
+	if err := st.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
+		p, err := q.UpsertPrincipal(ctx, sqlcgen.UpsertPrincipalParams{
+			ID: pid, Kind: "human", Source: "local", ExternalID: "a",
+			Handle: "a", DisplayName: "A", CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		a, err := q.UpsertActor(ctx, sqlcgen.UpsertActorParams{
+			ID: aid, PrincipalID: p.ID, Handle: "a", DisplayName: "A", CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+			ActorID: a.ID, Key: "expired", Method: "POST", Path: "/api/v1/tasks",
+			RequestHash: "h1", ResponseStatus: 201, ResponseBody: `{}`, CreatedAt: now - 10_000,
+		}); err != nil {
+			return err
+		}
+		_, err = q.InsertIdempotencyKey(ctx, sqlcgen.InsertIdempotencyKeyParams{
+			ActorID: a.ID, Key: "fresh", Method: "POST", Path: "/api/v1/tasks",
+			RequestHash: "h2", ResponseStatus: 201, ResponseBody: `{}`, CreatedAt: now,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
 
-	// Project delete
-	if code, out, errStr := exec("project", "delete", "V12"); code != 0 || !strings.Contains(out, "deleted project V12") {
-		t.Fatalf("project delete: %d out=%q err=%q", code, out, errStr)
+	var wg sync.WaitGroup
+	startIdempotencyPruner(ctx, &wg, st, 2*time.Second, 20*time.Millisecond)
+
+	deadline := time.Now().Add(1 * time.Second)
+	for {
+		_, err := st.ReadQueries().GetIdempotencyKey(ctx, sqlcgen.GetIdempotencyKeyParams{
+			ActorID: aid, Key: "expired",
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for expired idempotency key to be pruned")
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
+
+	if _, err := st.ReadQueries().GetIdempotencyKey(ctx, sqlcgen.GetIdempotencyKeyParams{
+		ActorID: aid, Key: "fresh",
+	}); err != nil {
+		t.Fatalf("expected fresh key retained, got err=%v", err)
+	}
+
+	cancel()
+	wg.Wait()
+}
+
+func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dbPath := filepath.Join(t.TempDir(), "wait-cancel.db")
+	st, err := store.Open(baseCtx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.Migrate(baseCtx); err != nil {
+		t.Fatalf("store.Migrate: %v", err)
+	}
+
+	brk := broker.New()
+	svc := service.New(st, brk)
+	api := httpapi.NewServer(st, svc, identity.Config{DefaultActor: "alice"})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	httpSrv := newHTTPServer(baseCtx, ln.Addr().String(), api)
+	if httpSrv.WriteTimeout != 65*time.Second {
+		t.Fatalf("WriteTimeout = %v, want 65s", httpSrv.WriteTimeout)
+	}
+	if httpSrv.ReadTimeout != 30*time.Second || httpSrv.ReadHeaderTimeout != 10*time.Second || httpSrv.IdleTimeout != 120*time.Second {
+		t.Fatalf("unexpected timeouts: %+v", httpSrv)
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- httpSrv.Serve(ln)
+	}()
+
+	baseURL := "http://" + ln.Addr().String()
+	createProjReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/projects", strings.NewReader(`{"key":"SD","name":"Shutdown"}`))
+	createProjReq.Header.Set("Content-Type", "application/json")
+	createProjReq.Header.Set("X-Actor", "alice")
+	resp, err := http.DefaultClient.Do(createProjReq)
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	createTaskReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks", strings.NewReader(`{"project_id":"SD","title":"Wait task"}`))
+	createTaskReq.Header.Set("Content-Type", "application/json")
+	createTaskReq.Header.Set("X-Actor", "alice")
+	tResp, err := http.DefaultClient.Do(createTaskReq)
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	var task struct {
+		ReadableID  string `json:"readable_id"`
+		LastEventID int64  `json:"last_event_id"`
+	}
+	_ = json.NewDecoder(tResp.Body).Decode(&task)
+	_ = tResp.Body.Close()
+
+	waitDone := make(chan int, 1)
+	go func() {
+		body, _ := json.Marshal(map[string]any{"after": task.LastEventID, "timeout_ms": 20000})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks/"+task.ReadableID+"/wait", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Actor", "alice")
+		r, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			waitDone <- -1
+			return
+		}
+		_ = r.Body.Close()
+		waitDone <- r.StatusCode
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutdownCancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown error: %v", err)
+	}
+
+	if gotErr := <-serveErr; !errors.Is(gotErr, http.ErrServerClosed) {
+		t.Fatalf("Serve err = %v, want http.ErrServerClosed", gotErr)
+	}
+	<-waitDone
+	_ = httptest.NewRecorder()
 }

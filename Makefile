@@ -5,11 +5,9 @@ web-embed:
 	touch internal/webui/dist/.gitkeep
 
 build: web-embed
-	CGO_ENABLED=0 go build -o convened ./cmd/convened
 	CGO_ENABLED=0 go build -o convene ./cmd/convene
 
 build-no-ui:
-	CGO_ENABLED=0 go build -o convened ./cmd/convened
 	CGO_ENABLED=0 go build -o convene ./cmd/convene
 
 test:

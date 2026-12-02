@@ -215,11 +215,9 @@ export function LabelChip({
 
 export function ActorChip({
   actor,
-  showVia = true,
   size = 'sm',
 }: {
   actor: ActorSummary | null | undefined;
-  showVia?: boolean;
   size?: 'xs' | 'sm';
 }) {
   if (!actor) {
@@ -231,7 +229,7 @@ export function ActorChip({
     );
   }
 
-  const isAgent = Boolean(actor.profile || actor.via);
+  const isAgent = actor.kind === 'agent';
   const avatarSize = size === 'xs' ? 'h-4 w-4 text-[9px]' : 'h-5 w-5 text-[10px]';
 
   return (
@@ -262,11 +260,6 @@ export function ActorChip({
       <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
         {actor.display_name || actor.handle}
       </span>
-      {showVia && actor.via && (
-        <span className="shrink-0 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent)]">
-          via {actor.via}
-        </span>
-      )}
     </span>
   );
 }

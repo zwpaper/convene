@@ -331,7 +331,7 @@ type ParsedTaskRef struct {
 	Number int64
 }
 
-// ParseTaskRef parses a dual task reference: UUID, "TASK-<n>" (case-insensitive), or "#<n>".
+// ParseTaskRef parses a task reference: UUID, "TASK-<n>" (case-insensitive), "#<n>", or "<n>".
 func ParseTaskRef(ref string) (ParsedTaskRef, error) {
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" {
@@ -351,6 +351,10 @@ func ParseTaskRef(ref string) (ParsedTaskRef, error) {
 		if err != nil {
 			return ParsedTaskRef{}, validationErr(fmt.Sprintf("invalid task reference %q", ref))
 		}
+		return ParsedTaskRef{Number: num}, nil
+	}
+
+	if num, err := parsePositiveDigits(trimmed); err == nil {
 		return ParsedTaskRef{Number: num}, nil
 	}
 

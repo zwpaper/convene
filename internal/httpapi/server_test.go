@@ -45,7 +45,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	brk := broker.New()
 	svc := service.New(st, brk)
 	api := httpapi.NewServer(st, svc, identity.Config{
-		Tailscale: true,
+		DefaultActor:       "local-default",
+		DefaultDisplayName: "Local Default",
 	})
 	ts := httptest.NewServer(api)
 
@@ -98,15 +99,14 @@ func (e *testEnv) do(method, path string, actor *actorHeaders, body any, extraHe
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if actor != nil {
-		req.Header.Set("Tailscale-User-Login", actor.Login)
+		if actor.Login != "" {
+			req.Header.Set("X-Actor", actor.Login)
+		}
 		if actor.Name != "" {
-			req.Header.Set("Tailscale-User-Name", actor.Name)
+			req.Header.Set("X-Actor-Name", actor.Name)
 		}
 		if actor.Profile != "" {
 			req.Header.Set("X-Actor-Profile", actor.Profile)
-		}
-		if actor.Avatar != "" {
-			req.Header.Set("Tailscale-User-Profile-Pic", actor.Avatar)
 		}
 	}
 	for k, v := range extraHeaders {
@@ -135,7 +135,7 @@ func decodeBody(t *testing.T, resp *http.Response, dst any) []byte {
 	return raw
 }
 
-func TestE2EHealthzAnd2DIdentity(t *testing.T) {
+func TestE2EHealthzAnd1DIdentity(t *testing.T) {
 	env := newTestEnv(t)
 
 	// Unauthenticated /healthz succeeds.
@@ -145,23 +145,34 @@ func TestE2EHealthzAnd2DIdentity(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Unauthenticated /api/v1/me fails closed with 401 RFC 9457 problem+json.
-	unauth := env.do(http.MethodGet, "/api/v1/me", nil, nil, nil)
-	if unauth.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauth /me status = %d, want 401", unauth.StatusCode)
+	// Default local actor on /api/v1/me without headers -> 200 zero-friction access.
+	defResp := env.do(http.MethodGet, "/api/v1/me", nil, nil, nil)
+	if defResp.StatusCode != http.StatusOK {
+		t.Fatalf("default /me status = %d, want 200", defResp.StatusCode)
 	}
-	if ct := unauth.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
+	var meDefault map[string]any
+	decodeBody(t, defResp, &meDefault)
+	if meDefault["actor"].(map[string]any)["handle"] != "local-default" {
+		t.Fatalf("unexpected default actor: %+v", meDefault["actor"])
+	}
+
+	// Invalid/empty X-Actor-Profile -> 400 RFC 9457 problem+json.
+	badProf := env.do(http.MethodGet, "/api/v1/me", nil, nil, map[string]string{"X-Actor-Profile": ""})
+	if badProf.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty X-Actor-Profile /me status = %d, want 400", badProf.StatusCode)
+	}
+	if ct := badProf.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
 		t.Fatalf("Content-Type = %q, want application/problem+json", ct)
 	}
 	var prob map[string]any
-	decodeBody(t, unauth, &prob)
-	if prob["code"] != "unauthorized" || prob["request_id"] == "" {
+	decodeBody(t, badProf, &prob)
+	if prob["code"] != "invalid_actor_profile" || prob["request_id"] == "" {
 		t.Fatalf("unexpected problem payload: %+v", prob)
 	}
 
-	// Human identity + agent profile share principal, distinct actors, NO "can" field.
-	human := &actorHeaders{Login: "alice@tailnet.ts.net", Name: "Alice", Avatar: "https://example.com/a.png"}
-	agent := &actorHeaders{Login: "alice@tailnet.ts.net", Name: "Alice", Profile: "coder-1"}
+	// Human identity + agent identity have distinct principals and actors, NO "can" field.
+	human := &actorHeaders{Login: "alice", Name: "Alice"}
+	agent := &actorHeaders{Login: "alice", Name: "Alice", Profile: "coder-1"}
 
 	var meHuman, meAgent map[string]any
 	respH := env.do(http.MethodGet, "/api/v1/me", human, nil, nil)
@@ -184,17 +195,20 @@ func TestE2EHealthzAnd2DIdentity(t *testing.T) {
 	pA := meAgent["principal"].(map[string]any)
 	aA := meAgent["actor"].(map[string]any)
 
-	if pH["id"] != pA["id"] {
-		t.Fatalf("expected shared principal ID, got %v vs %v", pH["id"], pA["id"])
+	if pH["id"] == pA["id"] {
+		t.Fatalf("expected distinct principal IDs for 1D human vs agent, got %v", pH["id"])
+	}
+	if pH["kind"] != "human" || pA["kind"] != "agent" {
+		t.Fatalf("unexpected principal kinds: human=%v agent=%v", pH["kind"], pA["kind"])
 	}
 	if aH["id"] == aA["id"] {
 		t.Fatalf("expected distinct actor IDs")
 	}
-	if aA["handle"] != "alice/coder-1" || aA["display_name"] != "coder-1" {
+	if aA["profile"] != nil || aA["handle"] != "coder-1" || aA["display_name"] != "coder-1" {
 		t.Fatalf("unexpected agent actor: %+v", aA)
 	}
 
-	// /api/v1/actors returns both actors.
+	// /api/v1/actors returns default, human, and agent actors.
 	respActors := env.do(http.MethodGet, "/api/v1/actors", human, nil, nil)
 	if respActors.StatusCode != http.StatusOK {
 		t.Fatalf("/actors status = %d", respActors.StatusCode)
@@ -203,8 +217,8 @@ func TestE2EHealthzAnd2DIdentity(t *testing.T) {
 		Actors []map[string]any `json:"actors"`
 	}
 	decodeBody(t, respActors, &actorsRes)
-	if len(actorsRes.Actors) != 2 {
-		t.Fatalf("expected 2 actors, got %d", len(actorsRes.Actors))
+	if len(actorsRes.Actors) != 3 {
+		t.Fatalf("expected 3 actors, got %d", len(actorsRes.Actors))
 	}
 }
 
@@ -1198,7 +1212,7 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		"description": `Searchable a:b "unclosed AND OR NOT`,
 		"labels":      []string{"backend"},
 	}, nil), &parent)
-	if parent.CreatedByActor == nil || parent.CreatedByActor.Handle != "alice" || parent.CreatedByActor.Via != nil {
+	if parent.CreatedByActor == nil || parent.CreatedByActor.Handle != "alice" || parent.CreatedByActor.Kind != "human" || parent.CreatedByActor.Profile != nil || parent.CreatedByActor.Via != nil {
 		t.Fatalf("unexpected human CreatedByActor: %+v", parent.CreatedByActor)
 	}
 	if parent.LastEventID <= 0 {
@@ -1216,11 +1230,11 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		"title":          "Subtask",
 		"assignee_id":    meCoder.Actor.ID,
 	}, nil), &child)
-	if child.CreatedByActor == nil || child.CreatedByActor.Handle != "alice/coder" || child.CreatedByActor.Via == nil || *child.CreatedByActor.Via != "alice" {
-		t.Fatalf("unexpected profiled CreatedByActor: %+v", child.CreatedByActor)
+	if child.CreatedByActor == nil || child.CreatedByActor.Handle != "coder" || child.CreatedByActor.Kind != "agent" || child.CreatedByActor.Profile != nil || child.CreatedByActor.Via != nil {
+		t.Fatalf("unexpected 1D agent CreatedByActor: %+v", child.CreatedByActor)
 	}
-	if child.AssigneeActor == nil || child.AssigneeActor.Via == nil || *child.AssigneeActor.Via != "alice" {
-		t.Fatalf("unexpected profiled AssigneeActor: %+v", child.AssigneeActor)
+	if child.AssigneeActor == nil || child.AssigneeActor.Handle != "coder" || child.AssigneeActor.Kind != "agent" || child.AssigneeActor.Via != nil {
+		t.Fatalf("unexpected 1D agent AssigneeActor: %+v", child.AssigneeActor)
 	}
 
 	// Add dependency: parent depends on blocker; add external ref on parent.
@@ -1244,7 +1258,7 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 	if !gotParent.IsBlocked || gotParent.Dependencies[0].IsBlocked {
 		t.Fatalf("unexpected IsBlocked: parent=%v dep=%v", gotParent.IsBlocked, gotParent.Dependencies[0].IsBlocked)
 	}
-	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Via == nil {
+	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Handle != "coder" || gotParent.Subtasks[0].CreatedByActor.Kind != "agent" || gotParent.Subtasks[0].CreatedByActor.Via != nil {
 		t.Fatalf("unexpected subtask enrichment: %+v", gotParent.Subtasks)
 	}
 
@@ -1282,8 +1296,8 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		Events []service.EventView `json:"events"`
 	}
 	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+child.ReadableID+"/events/query", alice, map[string]any{"after": 0}, nil), &evRes)
-	if len(evRes.Events) == 0 || evRes.Events[0].Actor == nil || evRes.Events[0].Actor.Via == nil || *evRes.Events[0].Actor.Via != "alice" {
-		t.Fatalf("expected EventView with enriched actor, got %+v", evRes.Events)
+	if len(evRes.Events) == 0 || evRes.Events[0].Actor == nil || evRes.Events[0].Actor.Handle != "coder" || evRes.Events[0].Actor.Kind != "agent" || evRes.Events[0].Actor.Via != nil {
+		t.Fatalf("expected EventView with 1D agent actor, got %+v", evRes.Events)
 	}
 }
 
@@ -1781,7 +1795,7 @@ func newTestEnvWithUI(t *testing.T, uiHandler http.Handler) *testEnv {
 	brk := broker.New()
 	svc := service.New(st, brk)
 	api := httpapi.NewServerWithUI(st, svc, identity.Config{
-		Tailscale: true,
+		DefaultActor: "local-default",
 	}, uiHandler)
 	ts := httptest.NewServer(api)
 
@@ -1838,12 +1852,15 @@ func TestEmbeddedUIAndCSRFSameOriginGuard(t *testing.T) {
 		t.Fatalf("/healthz body = %+v, want status=ok", healthBody)
 	}
 
-	// 3. GET /api/v1/nonexistent never falls back to index.html (401 unauth, 404 auth).
-	unauthAPI := env.do(http.MethodGet, "/api/v1/nonexistent", nil, nil, nil)
-	if unauthAPI.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauth GET /api/v1/nonexistent status = %d, want 401", unauthAPI.StatusCode)
+	// 3. GET /api/v1/nonexistent never falls back to index.html (returns 404 JSON).
+	defAPI := env.do(http.MethodGet, "/api/v1/nonexistent", nil, nil, nil)
+	defBody := string(decodeBody(t, defAPI, nil))
+	if defAPI.StatusCode != http.StatusNotFound {
+		t.Fatalf("default GET /api/v1/nonexistent status = %d, want 404", defAPI.StatusCode)
 	}
-	_ = unauthAPI.Body.Close()
+	if strings.Contains(defBody, "SPA Index") {
+		t.Fatalf("/api/v1/nonexistent must never fall back to SPA index.html")
+	}
 
 	authAPI := env.do(http.MethodGet, "/api/v1/nonexistent", alice, nil, nil)
 	authBody := string(decodeBody(t, authAPI, nil))

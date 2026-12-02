@@ -10,8 +10,8 @@
 ```
 
 `payload` is a JSON **string**. `category` ∈ `comment | activity | system`. `actor` is the inline
-`ActorSummary` (`{id, principal_id, kind, handle, display_name, profile, via, avatar_url}`; `via`
-names the principal an agent acts for). `parent_event_id` links a threaded reply to its parent
+`ActorSummary` (`{id, principal_id, kind, handle, display_name, profile, via, avatar_url}`; `kind`
+is `"human"` or `"agent"`, while `profile` and `via` are `null` under 1D identity). `parent_event_id` links a threaded reply to its parent
 comment; `edited_at` is stamped when a comment is edited; `deleted_at` is set when a comment is
 soft-deleted (its body is redacted to `{"body":"","deleted":true}`).
 
@@ -115,7 +115,7 @@ curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
 
 ### Retrying `/wait` across a server restart or shutdown
 
-`convened` cancels active `/wait` requests as soon as it receives `SIGTERM`/`SIGINT`, so a call can
+The server cancels active `/wait` requests as soon as it receives `SIGTERM`/`SIGINT`, so a call can
 end in one of two ways:
 
 1. A **`503`** problem response with `code: "shutting_down"` and a `Retry-After: 2` header:

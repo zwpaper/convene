@@ -13,6 +13,7 @@ optimistic concurrency, idempotency, error codes) that every other spec assumes.
 | Comments (create/edit/delete/replies), `events/query` timeline, `task.unblocked`, and `POST /tasks/{ref}/wait` long-poll (`503 shutting_down`) | [`events-wait.md`](events-wait.md) |
 | External refs upsert/query/lookup/delete (`POST /external-refs`, `POST /external-refs/query`, `POST /external-refs/lookup`, `DELETE /external-refs`) | [`external-refs.md`](external-refs.md) |
 
-Every route is served by `convened` and mirrors `internal/httpapi/server.go` plus the handlers in
-`internal/httpapi/handlers_*.go`. All routes are relative to the server root
-(`https://convene.<tailnet>.ts.net`); every `/api/v1/*` route is Tailscale-authenticated.
+Every route is served by `convene serve` and mirrors `internal/httpapi/server.go` plus the handlers
+in `internal/httpapi/handlers_*.go`. All routes are relative to the server root
+(`http://127.0.0.1:8080`); every `/api/v1/*` route resolves a local-first caller identity from the
+optional `X-Actor` headers (see [`identity.md`](identity.md)).

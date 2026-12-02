@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,43 +10,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/zwpaper/convene/internal/client"
+	"github.com/zwpaper/convene/internal/identity"
+	"github.com/zwpaper/convene/internal/service"
+	"github.com/zwpaper/convene/internal/store"
+	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
-
-type cliOptions struct {
-	url            string
-	profile        string
-	tailscaleLogin string
-	tailscaleName  string
-	request        bool
-	output         string
-}
-
-func defaultCLIOptions() cliOptions {
-	u := strings.TrimSpace(os.Getenv("CONVENE_URL"))
-	if u == "" {
-		u = "http://127.0.0.1:8080"
-	}
-	return cliOptions{
-		url:            u,
-		profile:        strings.TrimSpace(os.Getenv("CONVENE_PROFILE")),
-		tailscaleLogin: strings.TrimSpace(os.Getenv("CONVENE_TAILSCALE_LOGIN")),
-		tailscaleName:  strings.TrimSpace(os.Getenv("CONVENE_TAILSCALE_NAME")),
-		output:         "text",
-	}
-}
-
-func registerGlobalFlags(fs *flag.FlagSet, opts *cliOptions) {
-	fs.StringVar(&opts.url, "url", opts.url, "Convene server URL (env CONVENE_URL)")
-	fs.StringVar(&opts.profile, "profile", opts.profile, "Actor profile sent as X-Actor-Profile (env CONVENE_PROFILE)")
-	fs.StringVar(&opts.profile, "as", opts.profile, "Alias for --profile")
-	fs.StringVar(&opts.tailscaleLogin, "tailscale-login", opts.tailscaleLogin, "Tailscale-User-Login header (env CONVENE_TAILSCALE_LOGIN)")
-	fs.StringVar(&opts.tailscaleName, "tailscale-name", opts.tailscaleName, "Tailscale-User-Name header (env CONVENE_TAILSCALE_NAME)")
-	fs.BoolVar(&opts.request, "request", opts.request, "Print outgoing HTTP request to stderr")
-	fs.StringVar(&opts.output, "output", opts.output, "Output format: text or json")
-}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -68,20 +36,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if opts.output != "text" && opts.output != "json" {
-		fmt.Fprintf(stderr, "error: invalid --output %q (expected text or json)\n", opts.output)
+	if !validateOutputFlag(&opts, stderr) {
 		return 2
-	}
-
-	newClient := func() *client.Client {
-		return client.New(client.Config{
-			BaseURL:        opts.url,
-			Profile:        opts.profile,
-			TailscaleLogin: opts.tailscaleLogin,
-			TailscaleName:  opts.tailscaleName,
-			DebugRequest:   opts.request,
-			DebugWriter:    stderr,
-		})
 	}
 
 	ctx := context.Background()
@@ -92,20 +48,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "help", "-h", "--help":
 		printRootUsage(stdout)
 		return 0
-	case "health":
-		return runHealth(ctx, &opts, newClient, subArgs, stdout, stderr)
+	case "init":
+		return runInit(ctx, &opts, subArgs, stdout, stderr)
+	case "serve":
+		return runServe(&opts, subArgs, stdout, stderr)
+	case "board":
+		return runBoard(ctx, &opts, subArgs, stdout, stderr)
+	case "db":
+		return runDB(ctx, &opts, subArgs, stdout, stderr)
 	case "me":
-		return runMe(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runMe(ctx, &opts, subArgs, stdout, stderr)
 	case "actors":
-		return runActors(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runActors(ctx, &opts, subArgs, stdout, stderr)
 	case "project":
-		return runProject(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runProject(ctx, &opts, subArgs, stdout, stderr)
 	case "label":
-		return runLabel(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runLabel(ctx, &opts, subArgs, stdout, stderr)
 	case "task":
-		return runTask(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runTask(ctx, &opts, subArgs, stdout, stderr)
 	case "ref":
-		return runRef(ctx, &opts, newClient, subArgs, stdout, stderr)
+		return runRef(ctx, &opts, subArgs, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "error: unknown command %q\n", cmd)
 		printRootUsage(stderr)
@@ -117,212 +79,198 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: convene [global flags] <command> [args]
 
 Global flags:
-  --url              Server base URL (env CONVENE_URL, default http://127.0.0.1:8080)
-  --profile, --as    Actor profile X-Actor-Profile (env CONVENE_PROFILE)
-  --tailscale-login  Tailscale-User-Login header (env CONVENE_TAILSCALE_LOGIN)
-  --tailscale-name   Tailscale-User-Name header (env CONVENE_TAILSCALE_NAME)
-  --request          Pretty-print outgoing HTTP request to stderr
+  --db               SQLite database file path (env CONVENE_DB)
+  --cwd              Working directory for .convene/convene.db lookup (env CONVENE_CWD)
+  --actor            Local actor identifier (env CONVENE_ACTOR, default OS user)
+  --profile, --as    Actor identity name (env CONVENE_PROFILE, default OS user)
+  --json             Shorthand for --output json
   --output           Output format: text | json (default text)
 
 Commands:
-  health             Check server /healthz
-  me                 Show authenticated actor & principal
+  init               Initialize .convene/convene.db in cwd (or --cwd)
+  serve              Start HTTP API + embedded Web UI server
+  board              Render terminal Kanban board
+  db backup          Write a consistent SQLite snapshot (VACUUM INTO)
+  me                 Show active local actor & principal
   actors             List registered actors
   project            create | list | get | update | delete
   label              create | list | update | delete
-  task               create | query | get | patch | complete | reopen | assign |
-                     unassign | move | delete | restore | bulk-complete |
-                     comment | comment-edit | comment-delete | events | wait |
-                     label-add | label-rm | dep-add | dep-rm
+  task               <ref> | create | list | query | get | patch | edit | complete |
+                     reopen | assign | unassign | move | delete | restore |
+                     bulk-complete | comment | comment-edit | comment-delete |
+                     events | wait | label-add | label-rm | dep-add | dep-rm
   ref                upsert | lookup | list | delete`)
 }
 
-func newSubFlagSet(name string, opts *cliOptions, stderr io.Writer) *flag.FlagSet {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	registerGlobalFlags(fs, opts)
-	return fs
-}
-
-func validateOutputFlag(opts *cliOptions, stderr io.Writer) bool {
-	if opts.output != "text" && opts.output != "json" {
-		fmt.Fprintf(stderr, "error: invalid --output %q (expected text or json)\n", opts.output)
-		return false
-	}
-	return true
-}
-
-func parseMixed(fs *flag.FlagSet, args []string, opts *cliOptions, stderr io.Writer) ([]string, int) {
-	pos, err := parseInterspersedFlags(fs, args)
-	if err != nil {
-		return nil, 2
-	}
-	if !validateOutputFlag(opts, stderr) {
-		return nil, 2
-	}
-	return pos, 0
-}
-
-func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
-	var (
-		flagArgs []string
-		posArgs  []string
-	)
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			posArgs = append(posArgs, args[i+1:]...)
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			posArgs = append(posArgs, a)
-			continue
-		}
-		trimmed := strings.TrimPrefix(a, "--")
-		if trimmed == a {
-			trimmed = strings.TrimPrefix(a, "-")
-		}
-		name, _, hasEq := strings.Cut(trimmed, "=")
-		f := fs.Lookup(name)
-		if f == nil {
-			// Let flag.FlagSet report standard error (including -h/--help).
-			if err := fs.Parse([]string{a}); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		isBool := false
-		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
-			isBool = true
-		}
-		if hasEq {
-			flagArgs = append(flagArgs, a)
-		} else if isBool {
-			if i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
-				flagArgs = append(flagArgs, a+"="+strings.ToLower(args[i+1]))
-				i++
-			} else {
-				flagArgs = append(flagArgs, a)
-			}
-		} else {
-			flagArgs = append(flagArgs, a)
-			if i+1 < len(args) {
-				i++
-				flagArgs = append(flagArgs, args[i])
-			}
-		}
-	}
-	if err := fs.Parse(flagArgs); err != nil {
-		return nil, err
-	}
-	return posArgs, nil
-}
-
-func writeError(err error, opts *cliOptions, stderr io.Writer) int {
-	var apiErr *client.APIError
-	if errors.As(err, &apiErr) {
-		if opts.output == "json" && len(bytes.TrimSpace(apiErr.RawBody)) > 0 {
-			var pretty bytes.Buffer
-			if json.Indent(&pretty, bytes.TrimSpace(apiErr.RawBody), "", "  ") == nil {
-				fmt.Fprintln(stderr, pretty.String())
-			} else {
-				fmt.Fprintln(stderr, string(apiErr.RawBody))
-			}
-			return 1
-		}
-		if apiErr.StatusCode == 412 && apiErr.Problem != nil && apiErr.Problem.Current != nil {
-			cur := apiErr.Problem.Current
-			fmt.Fprintf(stderr, "conflict (412): %s (current version=v%d status=%s title=%q)\n",
-				apiErr.Problem.Detail, cur.Version, cur.Status, cur.Title)
-			if apiErr.Problem.Hint != "" {
-				fmt.Fprintf(stderr, "hint: %s\n", apiErr.Problem.Hint)
-			}
-			return 1
-		}
-		fmt.Fprintf(stderr, "error: %s\n", apiErr.Error())
-		return 1
-	}
-	fmt.Fprintf(stderr, "error: %v\n", err)
-	return 1
-}
-
-func writeJSONOutput(raw client.RawResponse, stdout io.Writer) {
-	trimmed := bytes.TrimSpace(raw.Body)
-	if len(trimmed) == 0 {
-		fmt.Fprintln(stdout, "{}")
-		return
-	}
-	var pretty bytes.Buffer
-	if json.Indent(&pretty, trimmed, "", "  ") == nil {
-		fmt.Fprintln(stdout, pretty.String())
-		return
-	}
-	fmt.Fprintln(stdout, string(trimmed))
-}
-
-func runHealth(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
-	fs := newSubFlagSet("health", opts, stderr)
+func runInit(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
+	fs := newSubFlagSet("init", opts, stderr)
+	var projectKey, projectName string
+	fs.StringVar(&projectKey, "project", "", "Optional initial project key")
+	fs.StringVar(&projectName, "name", "", "Optional initial project name (defaults to project key)")
 	if _, code := parseMixed(fs, args, opts, stderr); code != 0 {
 		return code
 	}
-	res, raw, err := newClient().Health(ctx)
+
+	dbPath, err := resolveInitDBPath(opts.db, opts.cwd)
 	if err != nil {
 		return writeError(err, opts, stderr)
 	}
-	if opts.output == "json" {
-		writeJSONOutput(raw, stdout)
-		return 0
+
+	st, err := openStoreAndMigrate(ctx, dbPath)
+	if err != nil {
+		return writeError(err, opts, stderr)
 	}
-	fmt.Fprintln(stdout, res.Status)
+	defer func() { _ = st.Close() }()
+
+	caller, err := identity.ResolveLocalCaller(ctx, st, opts.actor, "", opts.profile)
+	if err != nil {
+		return writeError(err, opts, stderr)
+	}
+
+	var proj *sqlcgen.Project
+	if strings.TrimSpace(projectKey) != "" {
+		svc := service.New(st, nil)
+		existing, getErr := svc.GetProject(ctx, projectKey)
+		if getErr == nil {
+			proj = &existing
+		} else if errors.Is(getErr, service.ErrNotFound) {
+			name := strings.TrimSpace(projectName)
+			if name == "" {
+				name = strings.TrimSpace(projectKey)
+			}
+			created, createErr := svc.CreateProject(ctx, caller, service.CreateProjectInput{
+				Key:  projectKey,
+				Name: name,
+			})
+			if createErr != nil {
+				return writeError(createErr, opts, stderr)
+			}
+			proj = &created
+		} else {
+			return writeError(getErr, opts, stderr)
+		}
+	}
+
+	if opts.output == "json" {
+		out := map[string]any{
+			"db_path": dbPath,
+		}
+		if proj != nil {
+			out["project"] = proj
+		}
+		return writeJSONValue(out, stdout)
+	}
+
+	fmt.Fprintln(stdout, dbPath)
 	return 0
 }
 
-func runMe(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func runDB(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "backup" {
+		fmt.Fprintln(stderr, "usage: convene db backup --out <dest> [--db <path>]")
+		return 2
+	}
+
+	fs := newSubFlagSet("db backup", opts, stderr)
+	var outPath string
+	fs.StringVar(&outPath, "out", "", "Destination backup SQLite file path (required)")
+	if _, code := parseMixed(fs, args[1:], opts, stderr); code != 0 {
+		return code
+	}
+	if strings.TrimSpace(outPath) == "" {
+		fmt.Fprintln(stderr, "error: --out is required")
+		return 2
+	}
+
+	dbPath, err := resolveDBPath(opts.db, opts.cwd)
+	if err != nil {
+		return writeError(err, opts, stderr)
+	}
+
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return writeError(fmt.Errorf("source database unavailable (%s): %w", dbPath, err), opts, stderr)
+	}
+	if info.IsDir() {
+		return writeError(fmt.Errorf("source database path %q is a directory", dbPath), opts, stderr)
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return writeError(err, opts, stderr)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.BackupTo(ctx, outPath); err != nil {
+		return writeError(err, opts, stderr)
+	}
+
+	if opts.output == "json" {
+		return writeJSONValue(map[string]any{
+			"db":  dbPath,
+			"out": outPath,
+		}, stdout)
+	}
+	fmt.Fprintf(stdout, "backed up %s -> %s\n", dbPath, outPath)
+	return 0
+}
+
+func runMe(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	fs := newSubFlagSet("me", opts, stderr)
 	if _, code := parseMixed(fs, args, opts, stderr); code != 0 {
 		return code
 	}
-	res, raw, err := newClient().Me(ctx)
+
+	app, err := openApp(ctx, opts)
 	if err != nil {
 		return writeError(err, opts, stderr)
 	}
+	defer app.close()
+
 	if opts.output == "json" {
-		writeJSONOutput(raw, stdout)
-		return 0
+		return writeJSONValue(map[string]any{
+			"actor":     app.caller.Actor,
+			"principal": app.caller.Principal,
+		}, stdout)
 	}
-	profile := "<default>"
-	if res.Actor.Profile != nil {
-		profile = *res.Actor.Profile
-	}
-	fmt.Fprintf(stdout, "actor=%s (%s, profile=%s) principal=%s (%s)\n",
-		res.Actor.Handle, res.Actor.ID, profile, res.Principal.ExternalID, res.Principal.ID)
+
+	fmt.Fprintf(stdout, "actor=%s (%s, kind=%s) principal=%s (%s)\n",
+		app.caller.Actor.Handle, app.caller.Actor.ID, app.caller.Principal.Kind, app.caller.Principal.ExternalID, app.caller.Principal.ID)
 	return 0
 }
 
-func runActors(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func runActors(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	fs := newSubFlagSet("actors", opts, stderr)
 	if _, code := parseMixed(fs, args, opts, stderr); code != 0 {
 		return code
 	}
-	actors, raw, err := newClient().Actors(ctx)
+
+	app, err := openApp(ctx, opts)
 	if err != nil {
 		return writeError(err, opts, stderr)
 	}
+	defer app.close()
+
+	actors, err := app.svc.ListActors(ctx)
+	if err != nil {
+		return writeError(err, opts, stderr)
+	}
+	if actors == nil {
+		actors = []sqlcgen.Actor{}
+	}
+
 	if opts.output == "json" {
-		writeJSONOutput(raw, stdout)
-		return 0
+		return writeJSONValue(map[string]any{
+			"actors": actors,
+		}, stdout)
 	}
 	for _, a := range actors {
-		prof := "-"
-		if a.Profile != nil {
-			prof = *a.Profile
-		}
-		fmt.Fprintf(stdout, "%s\t%s\tprofile=%s\t%s\n", a.ID, a.Handle, prof, a.DisplayName)
+		fmt.Fprintf(stdout, "%s\t%s\t%s\n", a.ID, a.Handle, a.DisplayName)
 	}
 	return 0
 }
 
-func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: convene project <create|list|get|update|delete> [flags]")
 		return 2
@@ -344,15 +292,21 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 			fmt.Fprintln(stderr, "error: --key and --name are required")
 			return 2
 		}
-		proj, raw, err := newClient().CreateProject(ctx, client.CreateProjectInput{
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		proj, err := app.svc.CreateProject(ctx, app.caller, service.CreateProjectInput{
 			Key: key, Name: name, Description: desc,
 		})
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(proj, stdout)
 		}
 		printProject(stdout, proj)
 		return 0
@@ -364,13 +318,24 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
 			return code
 		}
-		projs, raw, err := newClient().ListProjects(ctx, includeArchived)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		projs, err := app.svc.ListProjects(ctx, includeArchived)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if projs == nil {
+			projs = []sqlcgen.Project{}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"projects": projs,
+			}, stdout)
 		}
 		for _, p := range projs {
 			printProject(stdout, p)
@@ -392,13 +357,19 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 			fmt.Fprintln(stderr, "error: project ID or key is required")
 			return 2
 		}
-		proj, raw, err := newClient().GetProject(ctx, id)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		proj, err := app.svc.GetProject(ctx, id)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(proj, stdout)
 		}
 		printProject(stdout, proj)
 		return 0
@@ -423,7 +394,7 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 			fmt.Fprintln(stderr, "error: project ID or key is required")
 			return 2
 		}
-		in := client.UpdateProjectInput{}
+		in := service.UpdateProjectInput{}
 		if name.set {
 			in.Name = &name.val
 		}
@@ -433,13 +404,19 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 		if archived.set {
 			in.Archived = &archived.val
 		}
-		proj, raw, err := newClient().UpdateProject(ctx, id, in)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		proj, err := app.svc.UpdateProject(ctx, app.caller, id, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(proj, stdout)
 		}
 		printProject(stdout, proj)
 		return 0
@@ -459,13 +436,21 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 			fmt.Fprintln(stderr, "error: project ID or key is required")
 			return 2
 		}
-		raw, err := newClient().DeleteProject(ctx, id)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		if err := app.svc.DeleteProject(ctx, app.caller, id); err != nil {
+			return writeError(err, opts, stderr)
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"deleted": true,
+				"id":      id,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "deleted project %s\n", id)
 		return 0
@@ -476,7 +461,7 @@ func runProject(ctx context.Context, opts *cliOptions, newClient func() *client.
 	}
 }
 
-func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: convene label <create|list|update|delete> [flags]")
 		return 2
@@ -506,13 +491,19 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 		if color.set {
 			colorPtr = &color.val
 		}
-		lbl, raw, err := newClient().CreateLabel(ctx, name, colorPtr)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		lbl, err := app.svc.CreateLabel(ctx, name, colorPtr)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(lbl, stdout)
 		}
 		fmt.Fprintf(stdout, "%s\t%s\n", lbl.ID, lbl.Name)
 		return 0
@@ -522,13 +513,24 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
 			return code
 		}
-		labels, raw, err := newClient().ListLabels(ctx)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		labels, err := app.svc.ListLabels(ctx)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if labels == nil {
+			labels = []sqlcgen.Label{}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"labels": labels,
+			}, stdout)
 		}
 		for _, l := range labels {
 			c := "-"
@@ -562,26 +564,34 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 			fmt.Fprintln(stderr, "error: label ID or name is required")
 			return 2
 		}
-		patch := map[string]any{}
+
+		var in service.UpdateLabelInput
 		if name.set {
-			patch["name"] = name.val
+			in.Name = &name.val
 		}
 		if clearColor {
-			patch["color"] = nil
+			in.Color = service.PatchField[string]{Set: true, Value: nil}
 		} else if color.set {
-			patch["color"] = color.val
+			v := color.val
+			in.Color = service.PatchField[string]{Set: true, Value: &v}
 		}
-		if len(patch) == 0 {
+		if in.Name == nil && !in.Color.Set {
 			fmt.Fprintln(stderr, "error: --name, --color, or --clear-color is required")
 			return 2
 		}
-		lbl, raw, err := newClient().UpdateLabel(ctx, id, patch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		lbl, err := app.svc.UpdateLabel(ctx, id, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(lbl, stdout)
 		}
 		fmt.Fprintf(stdout, "%s\t%s\n", lbl.ID, lbl.Name)
 		return 0
@@ -601,13 +611,21 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 			fmt.Fprintln(stderr, "error: label ID or name is required")
 			return 2
 		}
-		raw, err := newClient().DeleteLabel(ctx, id)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		if err := app.svc.DeleteLabel(ctx, id); err != nil {
+			return writeError(err, opts, stderr)
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"deleted": true,
+				"id":      id,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "deleted label %s\n", id)
 		return 0
@@ -618,13 +636,86 @@ func runLabel(ctx context.Context, opts *cliOptions, newClient func() *client.Cl
 	}
 }
 
-func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func isTaskSubcommand(s string) bool {
+	switch s {
+	case "create", "list", "query", "get", "patch", "edit",
+		"complete", "reopen", "assign", "unassign", "move",
+		"delete", "restore", "bulk-complete",
+		"comment", "comment-edit", "comment-delete",
+		"events", "wait", "label-add", "label-rm", "dep-add", "dep-rm":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstNonGlobalTaskArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return a
+		}
+		trimmed := strings.TrimPrefix(a, "--")
+		if trimmed == a {
+			trimmed = strings.TrimPrefix(a, "-")
+		}
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		switch name {
+		case "json":
+			if !hasEq && i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
+				i++
+			}
+		case "db", "cwd", "actor", "profile", "as", "output":
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene task <create|query|get|patch|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
+		fmt.Fprintln(stderr, "usage: convene task <ref|create|list|query|get|patch|edit|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
 		return 2
 	}
+	if args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(stdout, "usage: convene task <ref|create|list|query|get|patch|edit|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
+		return 0
+	}
+
 	sub := args[0]
 	subArgs := args[1:]
+
+	if !isTaskSubcommand(sub) {
+		cand := sub
+		if strings.HasPrefix(sub, "-") {
+			cand = firstNonGlobalTaskArg(args)
+		}
+		if cand != "" && isTaskSubcommand(cand) {
+			sub = cand
+			subArgs = removeFirstToken(args, cand)
+		} else if cand != "" {
+			if _, err := service.ParseTaskRef(cand); err == nil {
+				sub = "get"
+				subArgs = args
+			} else {
+				fmt.Fprintf(stderr, "error: unknown task subcommand %q\n", sub)
+				return 2
+			}
+		} else {
+			fmt.Fprintf(stderr, "error: unknown task subcommand %q\n", sub)
+			return 2
+		}
+	}
 
 	switch sub {
 	case "create":
@@ -644,7 +735,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			idemKey  string
 		)
 		fs.StringVar(&project, "project", "", "Project ID or key (required)")
-		fs.Var(&parent, "parent", "Parent task reference (UUID, TASK-n, #n)")
+		fs.Var(&parent, "parent", "Parent task reference (UUID, TASK-n, #n, n)")
 		fs.StringVar(&title, "title", "", "Task title (required)")
 		fs.StringVar(&desc, "description", "", "Task description")
 		fs.StringVar(&status, "status", "", "Initial status (backlog|todo|in_progress|done|cancelled)")
@@ -654,7 +745,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		fs.Var(&startAt, "start-at", "Start timestamp (epoch ms or RFC3339)")
 		fs.Var(&position, "position", "Initial position")
 		fs.Var(&labels, "label", "Attach label (repeatable)")
-		fs.StringVar(&idemKey, "idempotency-key", "", "Optional Idempotency-Key header")
+		fs.StringVar(&idemKey, "idempotency-key", "", "Optional idempotency key")
 		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
 			return code
 		}
@@ -662,7 +753,8 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: --project and --title are required")
 			return 2
 		}
-		in := client.CreateTaskInput{
+
+		in := service.CreateTaskInput{
 			ProjectID:   project,
 			Title:       title,
 			Description: desc,
@@ -687,18 +779,30 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if position.set {
 			in.Position = &position.val
 		}
-		task, raw, err := newClient().CreateTask(ctx, in, idemKey)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		res, err := app.svc.CreateTask(ctx, app.caller, in, buildCLIIdempotency(idemKey, "task.create", in))
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		task := res.Task
+		if res.Replayed != nil {
+			if err := json.Unmarshal(res.Replayed.Body, &task); err != nil {
+				return writeError(err, opts, stderr)
+			}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
 
-	case "query":
+	case "query", "list":
 		fs := newSubFlagSet("task query", opts, stderr)
 		var (
 			project         string
@@ -762,28 +866,31 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if _, code := parseMixed(fs, subArgs, opts, stderr); code != 0 {
 			return code
 		}
-		in := client.TaskQueryInput{
-			ProjectID:       project,
-			ParentTaskID:    parent,
-			TopLevelOnly:    topLevelOnly,
-			Statuses:        statuses,
-			IncludeClosed:   includeClosed,
-			IncludeDeferred: includeDeferred,
-			IncludeDeleted:  includeDeleted,
-			Priorities:      priorities,
-			Tags:            tags,
-			TagMode:         tagMode,
-			AssigneeID:      assignee,
-			AssigneeMe:      assigneeMe,
-			Unassigned:      unassigned,
-			Due:             due,
-			TZ:              tz,
-			Query:           query,
-			Sort:            sortExpr,
-			Order:           order,
-			Limit:           limit,
-			Cursor:          cursor,
-			Include:         includes,
+
+		in := service.TaskQueryInput{
+			TaskQuery: store.TaskQuery{
+				ProjectID:       project,
+				ParentTaskID:    parent,
+				TopLevelOnly:    topLevelOnly,
+				Statuses:        statuses,
+				IncludeClosed:   includeClosed,
+				IncludeDeferred: includeDeferred,
+				IncludeDeleted:  includeDeleted,
+				Priorities:      priorities,
+				Tags:            tags,
+				TagMode:         tagMode,
+				AssigneeID:      assignee,
+				Unassigned:      unassigned,
+				Due:             due,
+				TZ:              tz,
+				Query:           query,
+				Sort:            sortExpr,
+				Order:           order,
+				Limit:           limit,
+				Cursor:          cursor,
+			},
+			AssigneeMe: assigneeMe,
+			Include:    includes,
 		}
 		if dueBefore.set {
 			in.DueBefore = &dueBefore.val
@@ -806,13 +913,19 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if ready.set {
 			in.Ready = &ready.val
 		}
-		res, raw, err := newClient().QueryTasks(ctx, in)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		res, err := app.svc.QueryTasks(ctx, app.caller, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(res, stdout)
 		}
 		for _, t := range res.Tasks {
 			printTask(stdout, t)
@@ -834,18 +947,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().GetTask(ctx, pos[0], includes)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		task, err := app.svc.GetTask(ctx, pos[0], includes...)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTaskDetailed(stdout, task)
 		return 0
 
-	case "patch":
+	case "patch", "edit":
 		fs := newSubFlagSet("task patch", opts, stderr)
 		var (
 			ifMatch     string
@@ -885,53 +1004,83 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		patch := map[string]any{}
+
+		var in service.PatchTaskInput
+		changed := false
 		if clearParent || (parent.set && strings.TrimSpace(parent.val) == "") {
-			patch["parent_task_id"] = nil
+			in.ParentTaskID = service.PatchField[string]{Set: true, Value: nil}
+			changed = true
 		} else if parent.set {
-			patch["parent_task_id"] = parent.val
+			v := parent.val
+			in.ParentTaskID = service.PatchField[string]{Set: true, Value: &v}
+			changed = true
 		}
 		if title.set {
-			patch["title"] = title.val
+			in.Title = &title.val
+			changed = true
 		}
 		if desc.set {
-			patch["description"] = desc.val
+			in.Description = &desc.val
+			changed = true
 		}
 		if status.set {
-			patch["status"] = status.val
+			in.Status = &status.val
+			changed = true
 		}
 		if priority.set {
-			patch["priority"] = priority.val
+			in.Priority = &priority.val
+			changed = true
 		}
 		if unassign || (assignee.set && strings.TrimSpace(assignee.val) == "") {
-			patch["assignee_id"] = nil
+			in.AssigneeID = service.PatchField[string]{Set: true, Value: nil}
+			changed = true
 		} else if assignee.set {
-			patch["assignee_id"] = assignee.val
+			v := assignee.val
+			in.AssigneeID = service.PatchField[string]{Set: true, Value: &v}
+			changed = true
 		}
 		if clearDue {
-			patch["due_at"] = nil
+			in.DueAt = service.PatchField[int64]{Set: true, Value: nil}
+			changed = true
 		} else if dueAt.set {
-			patch["due_at"] = dueAt.val
+			v := dueAt.val
+			in.DueAt = service.PatchField[int64]{Set: true, Value: &v}
+			changed = true
 		}
 		if clearSt {
-			patch["start_at"] = nil
+			in.StartAt = service.PatchField[int64]{Set: true, Value: nil}
+			changed = true
 		} else if startAt.set {
-			patch["start_at"] = startAt.val
+			v := startAt.val
+			in.StartAt = service.PatchField[int64]{Set: true, Value: &v}
+			changed = true
 		}
 		if position.set {
-			patch["position"] = position.val
+			in.Position = &position.val
+			changed = true
 		}
-		if len(patch) == 0 {
+		if !changed {
 			fmt.Fprintln(stderr, "error: at least one field to patch must be provided")
 			return 2
 		}
-		task, raw, err := newClient().PatchTask(ctx, pos[0], ifMatch, patch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.PatchTask(ctx, app.caller, pos[0], ver, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -948,13 +1097,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().CompleteTask(ctx, pos[0], ifMatch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.CompleteTask(ctx, app.caller, pos[0], ver)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -972,13 +1132,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().ReopenTask(ctx, pos[0], ifMatch, status)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.ReopenTask(ctx, app.caller, pos[0], ver, status)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -1008,13 +1179,27 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: --assignee <actor-id> or --me is required")
 			return 2
 		}
-		task, raw, err := newClient().AssignTask(ctx, pos[0], ifMatch, assignee, me)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		if me {
+			assignee = app.caller.Actor.ID
+		}
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.AssignTask(ctx, app.caller, pos[0], ver, assignee)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -1031,13 +1216,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().UnassignTask(ctx, pos[0], ifMatch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.UnassignTask(ctx, app.caller, pos[0], ver)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -1064,7 +1260,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		in := client.MoveTaskInput{}
+		in := service.MoveTaskInput{}
 		if status.set {
 			in.Status = &status.val
 		}
@@ -1077,13 +1273,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if position.set {
 			in.Position = &position.val
 		}
-		task, raw, err := newClient().MoveTask(ctx, pos[0], ifMatch, in)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.MoveTask(ctx, app.caller, pos[0], ver, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -1100,13 +1307,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().DeleteTask(ctx, pos[0], ifMatch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveTaskVersion(ctx, app.svc, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.DeleteTask(ctx, app.caller, pos[0], ver)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		fmt.Fprintf(stdout, "deleted %s (v%d)\n", task.ReadableID, task.Version)
 		return 0
@@ -1123,13 +1341,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		task, raw, err := newClient().RestoreTask(ctx, pos[0], ifMatch)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ver, err := resolveDeletedTaskVersion(ctx, app.store, pos[0], ifMatch)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+
+		task, err := app.svc.RestoreTask(ctx, app.caller, pos[0], ver)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(task, stdout)
 		}
 		printTask(stdout, task)
 		return 0
@@ -1147,21 +1376,35 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: at least one task ref[:version] is required")
 			return 2
 		}
-		items := make([]client.BulkCompleteItem, 0, len(itemSpecs))
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		items := make([]service.BulkCompleteItem, 0, len(itemSpecs))
 		for _, spec := range itemSpecs {
-			ref, ver := parseBulkCompleteSpec(spec)
-			items = append(items, client.BulkCompleteItem{
+			ref, verStr := parseBulkCompleteSpec(spec)
+			if strings.TrimSpace(verStr) == "" {
+				t, getErr := app.svc.GetTask(ctx, ref)
+				if getErr != nil {
+					return writeError(getErr, opts, stderr)
+				}
+				verStr = fmt.Sprintf("v%d", t.Version)
+			}
+			items = append(items, service.BulkCompleteItem{
 				Ref:     ref,
-				IfMatch: ver,
+				IfMatch: verStr,
 			})
 		}
-		res, raw, err := newClient().BulkCompleteTasks(ctx, items)
+
+		res, err := app.svc.BulkCompleteTasks(ctx, app.caller, items)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(res, stdout)
 		}
 		for _, r := range res.Results {
 			if r.OK && r.Task != nil {
@@ -1181,7 +1424,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		)
 		fs.StringVar(&body, "body", "", "Comment body (required)")
 		fs.Var(&parentEventID, "parent-event-id", "Optional parent comment event ID for threaded reply")
-		fs.StringVar(&idemKey, "idempotency-key", "", "Optional Idempotency-Key header")
+		fs.StringVar(&idemKey, "idempotency-key", "", "Optional idempotency key")
 		pos, code := parseMixed(fs, subArgs, opts, stderr)
 		if code != 0 {
 			return code
@@ -1201,13 +1444,29 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if parentEventID.set {
 			parentPtr = &parentEventID.val
 		}
-		ev, raw, err := newClient().AddCommentReply(ctx, pos[0], body, parentPtr, idemKey)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		idem := buildCLIIdempotency(idemKey, "task.comment:"+pos[0], map[string]any{
+			"body":            body,
+			"parent_event_id": parentPtr,
+		})
+		res, err := app.svc.AddComment(ctx, app.caller, pos[0], body, parentPtr, idem)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		ev := res.Event
+		if res.Replayed != nil {
+			if err := json.Unmarshal(res.Replayed.Body, &ev); err != nil {
+				return writeError(err, opts, stderr)
+			}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(ev, stdout)
 		}
 		printEvent(stdout, ev)
 		return 0
@@ -1242,13 +1501,19 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: --body is required")
 			return 2
 		}
-		ev, raw, err := newClient().UpdateComment(ctx, pos[0], eventID.val, body)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ev, err := app.svc.UpdateComment(ctx, app.caller, pos[0], eventID.val, body)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(ev, stdout)
 		}
 		printEvent(stdout, ev)
 		return 0
@@ -1275,13 +1540,21 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: comment event ID is required")
 			return 2
 		}
-		raw, err := newClient().DeleteComment(ctx, pos[0], eventID.val)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		if err := app.svc.DeleteComment(ctx, app.caller, pos[0], eventID.val); err != nil {
+			return writeError(err, opts, stderr)
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"deleted":  true,
+				"event_id": eventID.val,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "deleted comment %d on %s\n", eventID.val, pos[0])
 		return 0
@@ -1304,13 +1577,24 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: task reference is required")
 			return 2
 		}
-		events, raw, err := newClient().QueryTaskEvents(ctx, pos[0], after, category, limit)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		events, err := app.svc.QueryTaskEvents(ctx, pos[0], after, category, limit)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if events == nil {
+			events = []service.EventView{}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"events": events,
+			}, stdout)
 		}
 		for _, ev := range events {
 			printEvent(stdout, ev)
@@ -1337,12 +1621,21 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 		if timeoutMS.set {
 			tPtr = &timeoutMS.val
 		}
-		res, raw, err := newClient().WaitTaskEvents(ctx, pos[0], after, tPtr)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		res, err := app.svc.WaitForTaskEvents(ctx, pos[0], after, tPtr)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
+			if code := writeJSONValue(res, stdout); code != 0 {
+				return code
+			}
 		} else if res.Reason == "timeout" {
 			fmt.Fprintln(stdout, "timeout")
 		} else {
@@ -1350,7 +1643,14 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 				printEvent(stdout, ev)
 			}
 		}
-		return client.WaitExitCode(res, nil)
+		switch res.Reason {
+		case "event":
+			return 0
+		case "timeout":
+			return 2
+		default:
+			return 1
+		}
 
 	case "label-add":
 		fs := newSubFlagSet("task label-add", opts, stderr)
@@ -1359,7 +1659,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			idemKey string
 		)
 		fs.Var(&labels, "label", "Label name (repeatable)")
-		fs.StringVar(&idemKey, "idempotency-key", "", "Optional Idempotency-Key header")
+		fs.StringVar(&idemKey, "idempotency-key", "", "Optional idempotency key")
 		pos, code := parseMixed(fs, subArgs, opts, stderr)
 		if code != 0 {
 			return code
@@ -1375,13 +1675,34 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: at least one label is required")
 			return 2
 		}
-		out, raw, err := newClient().AddTaskLabels(ctx, pos[0], labels, idemKey)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		res, err := app.svc.AddTaskLabels(ctx, app.caller, pos[0], labels, buildCLIIdempotency(idemKey, "task.label-add:"+pos[0], labels))
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		out := res.Labels
+		if res.Replayed != nil {
+			var wrapped struct {
+				Labels []sqlcgen.Label `json:"labels"`
+			}
+			if err := json.Unmarshal(res.Replayed.Body, &wrapped); err != nil {
+				return writeError(err, opts, stderr)
+			}
+			out = wrapped.Labels
+		}
+		if out == nil {
+			out = []sqlcgen.Label{}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"labels": out,
+			}, stdout)
 		}
 		names := make([]string, 0, len(out))
 		for _, l := range out {
@@ -1409,13 +1730,21 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: label name is required")
 			return 2
 		}
-		raw, err := newClient().RemoveTaskLabel(ctx, pos[0], label)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		if err := app.svc.RemoveTaskLabel(ctx, app.caller, pos[0], label); err != nil {
+			return writeError(err, opts, stderr)
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"removed": true,
+				"label":   label,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "removed label %s\n", label)
 		return 0
@@ -1427,7 +1756,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			idemKey   string
 		)
 		fs.StringVar(&dependsOn, "depends-on", "", "Blocking task ref")
-		fs.StringVar(&idemKey, "idempotency-key", "", "Optional Idempotency-Key header")
+		fs.StringVar(&idemKey, "idempotency-key", "", "Optional idempotency key")
 		pos, code := parseMixed(fs, subArgs, opts, stderr)
 		if code != 0 {
 			return code
@@ -1443,13 +1772,25 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: dependency task reference is required")
 			return 2
 		}
-		deps, raw, err := newClient().AddDependency(ctx, pos[0], dependsOn, idemKey)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		res, err := app.svc.AddDependency(ctx, app.caller, pos[0], dependsOn, buildCLIIdempotency(idemKey, "task.dep-add:"+pos[0], dependsOn))
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		deps := res.Dependencies
+		if res.Replayed != nil {
+			if err := json.Unmarshal(res.Replayed.Body, &deps); err != nil {
+				return writeError(err, opts, stderr)
+			}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(deps, stdout)
 		}
 		fmt.Fprintf(stdout, "%s depends on %d task(s)\n", pos[0], len(deps.Dependencies))
 		return 0
@@ -1473,13 +1814,21 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 			fmt.Fprintln(stderr, "error: dependency task reference is required")
 			return 2
 		}
-		raw, err := newClient().RemoveDependency(ctx, pos[0], dependsOn)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		if err := app.svc.RemoveDependency(ctx, app.caller, pos[0], dependsOn); err != nil {
+			return writeError(err, opts, stderr)
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"removed":    true,
+				"depends_on": dependsOn,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "removed dependency %s -> %s\n", pos[0], dependsOn)
 		return 0
@@ -1490,7 +1839,7 @@ func runTask(ctx context.Context, opts *cliOptions, newClient func() *client.Cli
 	}
 }
 
-func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Client, args []string, stdout, stderr io.Writer) int {
+func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: convene ref <upsert|lookup|list|delete> [flags]")
 		return 2
@@ -1522,7 +1871,8 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 			fmt.Fprintln(stderr, "error: --entity-id, --provider, and --external-id are required")
 			return 2
 		}
-		in := client.UpsertExternalRefInput{
+
+		in := service.UpsertExternalRefInput{
 			EntityType: entityType,
 			EntityID:   entityID,
 			Provider:   provider,
@@ -1534,13 +1884,19 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 		if strings.TrimSpace(metadata) != "" {
 			in.Metadata = json.RawMessage(metadata)
 		}
-		ref, raw, err := newClient().UpsertExternalRef(ctx, in)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ref, err := app.svc.UpsertExternalRef(ctx, app.caller, in)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(ref, stdout)
 		}
 		fmt.Fprintf(stdout, "%s:%s -> %s %s\n", ref.Provider, ref.ExternalID, ref.EntityType, ref.EntityID)
 		return 0
@@ -1562,13 +1918,19 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 			fmt.Fprintln(stderr, "error: --provider and --external-id are required")
 			return 2
 		}
-		ref, raw, err := newClient().LookupExternalRef(ctx, provider, externalID, entityType)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		ref, err := app.svc.LookupExternalRef(ctx, provider, externalID, entityType)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(ref, stdout)
 		}
 		fmt.Fprintf(stdout, "%s:%s -> %s %s\n", ref.Provider, ref.ExternalID, ref.EntityType, ref.EntityID)
 		return 0
@@ -1592,13 +1954,24 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 			fmt.Fprintln(stderr, "error: --entity-id is required")
 			return 2
 		}
-		refs, raw, err := newClient().ListExternalRefs(ctx, entityType, entityID)
+
+		app, err := openApp(ctx, opts)
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+		defer app.close()
+
+		refs, err := app.svc.ListExternalRefs(ctx, entityType, entityID)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		if refs == nil {
+			refs = []sqlcgen.ExternalRef{}
+		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"external_refs": refs,
+			}, stdout)
 		}
 		for _, r := range refs {
 			fmt.Fprintf(stdout, "%s:%s -> %s %s\n", r.Provider, r.ExternalID, r.EntityType, r.EntityID)
@@ -1624,13 +1997,26 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 			fmt.Fprintln(stderr, "error: --entity-id, --provider, and --external-id are required")
 			return 2
 		}
-		raw, err := newClient().DeleteExternalRef(ctx, entityType, entityID, provider, externalID)
+
+		app, err := openApp(ctx, opts)
+		if err != nil {
+			return writeError(err, opts, stderr)
+		}
+		defer app.close()
+
+		err = app.svc.DeleteExternalRef(ctx, app.caller, service.DeleteExternalRefInput{
+			EntityType: entityType,
+			EntityID:   entityID,
+			Provider:   provider,
+			ExternalID: externalID,
+		})
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
 		if opts.output == "json" {
-			writeJSONOutput(raw, stdout)
-			return 0
+			return writeJSONValue(map[string]any{
+				"deleted": true,
+			}, stdout)
 		}
 		fmt.Fprintf(stdout, "deleted ref %s:%s from %s %s\n", provider, externalID, entityType, entityID)
 		return 0
@@ -1641,7 +2027,20 @@ func runRef(ctx context.Context, opts *cliOptions, newClient func() *client.Clie
 	}
 }
 
-func printProject(w io.Writer, p client.Project) {
+func removeFirstToken(args []string, tok string) []string {
+	out := make([]string, 0, len(args)-1)
+	removed := false
+	for _, a := range args {
+		if !removed && a == tok {
+			removed = true
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func printProject(w io.Writer, p sqlcgen.Project) {
 	archived := ""
 	if p.ArchivedAt != nil {
 		archived = " [archived]"
@@ -1649,7 +2048,7 @@ func printProject(w io.Writer, p client.Project) {
 	fmt.Fprintf(w, "%s\t%s\t%s%s\n", p.Key, p.ID, p.Name, archived)
 }
 
-func printTask(w io.Writer, t client.Task) {
+func printTask(w io.Writer, t service.TaskView) {
 	blocked := ""
 	if t.IsBlocked {
 		blocked = " [BLOCKED]"
@@ -1666,8 +2065,10 @@ func parseBulkCompleteSpec(spec string) (ref string, ifMatch string) {
 	idx := strings.LastIndex(spec, ":")
 	if idx > 0 && idx < len(spec)-1 {
 		suffix := strings.TrimSpace(spec[idx+1:])
-		if client.NormalizeIfMatch(suffix) != suffix || strings.HasPrefix(suffix, "v") || strings.HasPrefix(suffix, "V") {
-			return spec[:idx], suffix
+		if strings.HasPrefix(suffix, "v") || strings.HasPrefix(suffix, "V") {
+			if _, err := strconv.ParseInt(suffix[1:], 10, 64); err == nil {
+				return spec[:idx], suffix
+			}
 		}
 		if _, err := strconv.ParseInt(suffix, 10, 64); err == nil {
 			return spec[:idx], suffix
@@ -1676,7 +2077,7 @@ func parseBulkCompleteSpec(spec string) (ref string, ifMatch string) {
 	return spec, ""
 }
 
-func printTaskDetailed(w io.Writer, t client.Task) {
+func printTaskDetailed(w io.Writer, t service.TaskView) {
 	printTask(w, t)
 	fmt.Fprintf(w, "id=%s project=%s pos=%.2f\n", t.ID, t.ProjectID, t.Position)
 	if t.ParentTaskID != nil {
@@ -1720,122 +2121,7 @@ func printTaskDetailed(w io.Writer, t client.Task) {
 	}
 }
 
-func printEvent(w io.Writer, ev client.Event) {
+func printEvent(w io.Writer, ev service.EventView) {
 	fmt.Fprintf(w, "#%d\t[%s]\t%s\tactor=%s\t%s\n",
 		ev.ID, ev.Category, ev.Type, ev.ActorID, ev.Payload)
-}
-
-// Custom flag value types.
-
-type optStringFlag struct {
-	set bool
-	val string
-}
-
-func (f *optStringFlag) String() string { return f.val }
-func (f *optStringFlag) Set(s string) error {
-	f.set = true
-	f.val = s
-	return nil
-}
-
-type optInt64Flag struct {
-	set bool
-	val int64
-}
-
-func (f *optInt64Flag) String() string { return strconv.FormatInt(f.val, 10) }
-func (f *optInt64Flag) Set(s string) error {
-	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil {
-		return err
-	}
-	f.set = true
-	f.val = v
-	return nil
-}
-
-type optFloat64Flag struct {
-	set bool
-	val float64
-}
-
-func (f *optFloat64Flag) String() string { return strconv.FormatFloat(f.val, 'g', -1, 64) }
-func (f *optFloat64Flag) Set(s string) error {
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return err
-	}
-	f.set = true
-	f.val = v
-	return nil
-}
-
-type optBoolFlag struct {
-	set bool
-	val bool
-}
-
-func (f *optBoolFlag) String() string   { return strconv.FormatBool(f.val) }
-func (f *optBoolFlag) IsBoolFlag() bool { return true }
-func (f *optBoolFlag) Set(s string) error {
-	v, err := strconv.ParseBool(strings.TrimSpace(s))
-	if err != nil {
-		return err
-	}
-	f.set = true
-	f.val = v
-	return nil
-}
-
-type optTimestampFlag struct {
-	set bool
-	val int64
-}
-
-func (f *optTimestampFlag) String() string { return strconv.FormatInt(f.val, 10) }
-func (f *optTimestampFlag) Set(s string) error {
-	trimmed := strings.TrimSpace(s)
-	if ms, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-		f.set = true
-		f.val = ms
-		return nil
-	}
-	t, err := time.Parse(time.RFC3339, trimmed)
-	if err != nil {
-		return fmt.Errorf("invalid timestamp %q (expected epoch ms or RFC3339)", s)
-	}
-	f.set = true
-	f.val = t.UnixMilli()
-	return nil
-}
-
-type stringSliceFlag []string
-
-func (f *stringSliceFlag) String() string { return strings.Join(*f, ",") }
-func (f *stringSliceFlag) Set(s string) error {
-	for _, part := range strings.Split(s, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			*f = append(*f, p)
-		}
-	}
-	return nil
-}
-
-type int64SliceFlag []int64
-
-func (f *int64SliceFlag) String() string { return "" }
-func (f *int64SliceFlag) Set(s string) error {
-	for _, part := range strings.Split(s, ",") {
-		p := strings.TrimSpace(part)
-		if p == "" {
-			continue
-		}
-		v, err := strconv.ParseInt(p, 10, 64)
-		if err != nil {
-			return err
-		}
-		*f = append(*f, v)
-	}
-	return nil
 }

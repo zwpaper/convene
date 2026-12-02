@@ -155,9 +155,6 @@ export function datetimeLocalToMs(val: string): number | null {
 
 export function formatActorLabel(actor: ActorSummary | null | undefined): string {
   if (!actor) return 'Unassigned';
-  if (actor.via) {
-    return `${actor.display_name} via ${actor.via}`;
-  }
   return actor.display_name || actor.handle;
 }
 

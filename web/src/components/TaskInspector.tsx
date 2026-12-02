@@ -686,7 +686,7 @@ export function TaskInspector({
                     }
                   >
                     <SelectTrigger className="h-7 text-[12px]">
-                      <ActorChip actor={task.assignee_actor} size="xs" showVia />
+                      <ActorChip actor={task.assignee_actor} size="xs" />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="unassigned">Unassigned</SelectItem>
@@ -1054,9 +1054,7 @@ export function TaskInspector({
                   <div className="flex flex-col divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)]">
                     {subtasks.map((sub) => {
                       const assignee = sub.assignee_actor;
-                      const isAgent = Boolean(
-                        assignee?.profile || assignee?.via
-                      );
+                      const isAgent = assignee?.kind === 'agent';
                       return (
                         <button
                           key={sub.id}
@@ -1333,7 +1331,7 @@ export function TaskInspector({
                           className="flex items-baseline justify-between gap-2 px-1 text-[11.5px] text-[var(--text-secondary)]"
                         >
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <ActorChip actor={ev.actor} size="xs" showVia />
+                            <ActorChip actor={ev.actor} size="xs" />
                             <span>{describeActivityEvent(ev)}</span>
                           </div>
                           <span className="shrink-0 tabular-nums text-[10.5px] text-[var(--text-tertiary)]">
@@ -1358,7 +1356,7 @@ export function TaskInspector({
                         className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-xs"
                       >
                         <div className="mb-1.5 flex items-center justify-between gap-2">
-                          <ActorChip actor={ev.actor} size="sm" showVia />
+                          <ActorChip actor={ev.actor} size="sm" />
                           <div className="flex items-center gap-1.5">
                             <span className="tabular-nums text-[11px] text-[var(--text-tertiary)]">
                               {formatRelativeTime(ev.created_at)}

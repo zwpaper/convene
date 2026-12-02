@@ -325,7 +325,7 @@ export function ListView({
         accessorFn: (row) => row.assignee_actor?.display_name ?? '',
         header: 'Assignee',
         cell: ({ row }) => (
-          <ActorChip actor={row.original.assignee_actor} size="xs" showVia />
+          <ActorChip actor={row.original.assignee_actor} size="xs" />
         ),
         size: 180,
       },

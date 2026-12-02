@@ -2,33 +2,33 @@ package e2e_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/zwpaper/convene/internal/client"
+	_ "modernc.org/sqlite"
 )
 
 type cliRunner struct {
 	t       *testing.T
-	baseURL string
-	login   string
-	name    string
+	cwd     string
+	actor   string
 	profile string
 }
 
 func (r *cliRunner) run(args ...string) (int, string, string) {
 	r.t.Helper()
-	full := []string{
-		"--url", r.baseURL,
-		"--tailscale-login", r.login,
-		"--tailscale-name", r.name,
+	full := []string{"--cwd", r.cwd}
+	if r.actor != "" {
+		full = append(full, "--actor", r.actor)
 	}
 	if r.profile != "" {
 		full = append(full, "--profile", r.profile)
@@ -63,7 +63,7 @@ func (r *cliRunner) mustOK(args ...string) (string, string) {
 
 func (r *cliRunner) mustJSON(dst any, args ...string) string {
 	r.t.Helper()
-	full := append([]string{"--output", "json"}, args...)
+	full := append([]string{"--json"}, args...)
 	out, errStr := r.mustOK(full...)
 	if !json.Valid([]byte(out)) {
 		r.t.Fatalf("convene %v stdout is not valid JSON:\n%s", full, out)
@@ -76,66 +76,68 @@ func (r *cliRunner) mustJSON(dst any, args ...string) string {
 	return errStr
 }
 
-func TestCLI_FullLifecycleRealBinary(t *testing.T) {
-	srv := startServer(t)
+func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
+	workDir := t.TempDir()
 
 	human := &cliRunner{
-		t:       t,
-		baseURL: srv.URL,
-		login:   "ada@example.com",
-		name:    "Ada Lovelace",
+		t:     t,
+		cwd:   workDir,
+		actor: "ada",
 	}
 	agent := &cliRunner{
 		t:       t,
-		baseURL: srv.URL,
-		login:   "ada@example.com",
-		name:    "Ada Lovelace",
+		cwd:     workDir,
+		actor:   "ada",
 		profile: "claude",
 	}
 
-	// 1. health, me, actors (both text and json)
-	out, _ := human.mustOK("health")
-	if strings.TrimSpace(out) != "ok" {
-		t.Fatalf("health text = %q, want ok", out)
-	}
-	var healthJSON client.HealthResponse
-	human.mustJSON(&healthJSON, "health")
-	if healthJSON.Status != "ok" {
-		t.Fatalf("health json = %+v", healthJSON)
+	// 1. init (creates .convene/convene.db directly on disk, no daemon running)
+	out, _ := human.mustOK("init", "--project", "CLI", "--name", "CLI Project")
+	wantDB := filepath.Join(workDir, ".convene", "convene.db")
+	if strings.TrimSpace(out) != wantDB {
+		t.Fatalf("init output = %q, want %q", strings.TrimSpace(out), wantDB)
 	}
 
+	// Verify discovery works from a nested subdirectory.
+	subDir := filepath.Join(workDir, "src", "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subRunner := &cliRunner{t: t, cwd: subDir, actor: "ada"}
+	var meSub MeResponse
+	subRunner.mustJSON(&meSub, "me")
+	if meSub.Principal.Source != "local" || meSub.Actor.Handle != "ada" {
+		t.Fatalf("me from subdir unexpected: %+v", meSub)
+	}
+
+	// 2. me, actors (1D agent identity via --profile claude)
 	out, _ = agent.mustOK("me")
-	if !strings.Contains(out, "ada/claude") || !strings.Contains(out, "profile=claude") {
+	if !strings.Contains(out, "actor=claude") || !strings.Contains(out, "kind=agent") {
 		t.Fatalf("me text unexpected: %q", out)
 	}
-	var meAgent client.MeResponse
-	errStr := agent.mustJSON(&meAgent, "--request", "me")
-	if !strings.Contains(errStr, "> GET "+srv.URL+"/api/v1/me") {
-		t.Fatalf("expected --request GET /api/v1/me on stderr, got:\n%s", errStr)
-	}
-
-	var meHuman client.MeResponse
+	var meAgent, meHuman MeResponse
+	agent.mustJSON(&meAgent, "me")
 	human.mustJSON(&meHuman, "me")
+	if meAgent.Principal.ID == meHuman.Principal.ID || meAgent.Actor.ID == meHuman.Actor.ID {
+		t.Fatalf("expected distinct principal and actor IDs for 1D identity: human=%+v agent=%+v", meHuman, meAgent)
+	}
+	if meAgent.Principal.Kind != "agent" || meAgent.Actor.Handle != "claude" || meAgent.Actor.Profile != nil {
+		t.Fatalf("unexpected 1D claude me response: %+v", meAgent)
+	}
 
 	out, _ = human.mustOK("actors")
-	if !strings.Contains(out, "ada/claude") {
-		t.Fatalf("actors text missing ada/claude: %q", out)
+	if !strings.Contains(out, "\tclaude\t") {
+		t.Fatalf("actors text missing claude: %q", out)
 	}
 	var actorsJSON struct {
-		Actors []client.Actor `json:"actors"`
+		Actors []Actor `json:"actors"`
 	}
 	human.mustJSON(&actorsJSON, "actors")
 	if len(actorsJSON.Actors) != 2 {
 		t.Fatalf("expected 2 actors, got %d", len(actorsJSON.Actors))
 	}
 
-	// 2. project create, list, get, update --archived true/false (v1.2 bool fix), delete
-	var proj client.Project
-	errStr = human.mustJSON(&proj, "--request", "project", "create", "--key", "CLI", "--name", "CLI Project", "--description", "initial")
-	if !strings.Contains(errStr, "> POST "+srv.URL+"/api/v1/projects") || !strings.Contains(errStr, `"key": "CLI"`) {
-		t.Fatalf("expected --request POST + JSON body on stderr, got:\n%s", errStr)
-	}
-
+	// 3. project list, get, update --archived true/false, create/delete
 	out, _ = human.mustOK("project", "list")
 	if !strings.Contains(out, "CLI\t") {
 		t.Fatalf("project list text unexpected: %q", out)
@@ -145,16 +147,14 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("project get text unexpected: %q", out)
 	}
 
-	// Archive with --archived true
-	var archivedProj client.Project
+	var archivedProj Project
 	human.mustJSON(&archivedProj, "project", "update", "CLI", "--archived", "true")
 	if archivedProj.ArchivedAt == nil {
 		t.Fatalf("expected archived_at set after --archived true")
 	}
 
-	// Default project list excludes archived; --include-archived includes
 	var projList struct {
-		Projects []client.Project `json:"projects"`
+		Projects []Project `json:"projects"`
 	}
 	human.mustJSON(&projList, "project", "list")
 	if len(projList.Projects) != 0 {
@@ -165,22 +165,20 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("expected 1 project with --include-archived, got %+v", projList.Projects)
 	}
 
-	// Unarchive with --archived false (verifying v1.2 bool fix!)
-	var unarchivedProj client.Project
+	var unarchivedProj Project
 	human.mustJSON(&unarchivedProj, "project", "update", "CLI", "--archived", "false")
 	if unarchivedProj.ArchivedAt != nil {
 		t.Fatalf("expected archived_at nil after --archived false, got %v", *unarchivedProj.ArchivedAt)
 	}
 
-	// Create disposable project and test project delete
 	human.mustOK("project", "create", "--key", "TEMP", "--name", "Temp")
 	out, _ = human.mustOK("project", "delete", "TEMP")
 	if !strings.Contains(out, "deleted project TEMP") {
 		t.Fatalf("project delete output = %q", out)
 	}
 
-	// 3. label create, list, update, delete
-	var lblBug client.Label
+	// 4. label create, list, update, delete
+	var lblBug Label
 	human.mustJSON(&lblBug, "label", "create", "--name", "bug", "--color", "#ff0000")
 	human.mustOK("label", "create", "--name", "tmp-lbl", "--color", "#00ff00")
 
@@ -188,7 +186,7 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	if !strings.Contains(out, "bug") || !strings.Contains(out, "tmp-lbl") {
 		t.Fatalf("label list text unexpected: %q", out)
 	}
-	var updatedLbl client.Label
+	var updatedLbl Label
 	human.mustJSON(&updatedLbl, "label", "update", "tmp-lbl", "--name", "urgent", "--color", "#ffaa00")
 	if updatedLbl.Name != "urgent" || updatedLbl.Color == nil || *updatedLbl.Color != "#ffaa00" {
 		t.Fatalf("label update mismatch: %+v", updatedLbl)
@@ -199,14 +197,14 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("label delete output = %q", out)
 	}
 
-	// 4. task create (--parent, --start-at, --due-at), task get, task query, patch, assign, unassign, move, complete, reopen, delete, restore
+	// 5. task create, `convene task 1` shorthand, edit/patch, query (--blocked false), board
 	now := time.Now().UTC()
 	pastStart := now.Add(-1 * time.Hour).Format(time.RFC3339)
 	futureStart := now.Add(24 * time.Hour).Format(time.RFC3339)
 	futureDue := now.Add(48 * time.Hour).Format(time.RFC3339)
 
-	var t1 client.Task
-	errStr = agent.mustJSON(&t1, "--request", "task", "create",
+	var t1 Task
+	agent.mustJSON(&t1, "task", "create",
 		"--project", "CLI",
 		"--title", "Parent task",
 		"--description", "Main root task",
@@ -215,24 +213,27 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		"--due-at", futureDue,
 		"--label", "bug",
 	)
-	if !strings.Contains(errStr, "> POST "+srv.URL+"/api/v1/tasks") || !strings.Contains(errStr, `"title": "Parent task"`) {
-		t.Fatalf("expected --request POST task body on stderr, got:\n%s", errStr)
-	}
-	if t1.ReadableID != "TASK-1" {
-		t.Fatalf("expected TASK-1, got %s", t1.ReadableID)
+	if t1.ReadableID != "TASK-1" || t1.CreatedBy != meAgent.Actor.ID {
+		t.Fatalf("unexpected TASK-1: %+v", t1)
 	}
 
-	var t2 client.Task
+	// Shorthand `convene task 1`
+	out, _ = human.mustOK("task", "1", "--include", "labels")
+	if !strings.Contains(out, "TASK-1") || !strings.Contains(out, "Parent task") || !strings.Contains(out, "labels: bug") {
+		t.Fatalf("`convene task 1` shorthand output unexpected:\n%s", out)
+	}
+
+	var t2 Task
 	human.mustJSON(&t2, "task", "create",
 		"--project", "CLI",
-		"--parent", "TASK-1",
+		"--parent", "1",
 		"--title", "Child blocker",
 	)
 	if t2.ParentTaskID == nil || *t2.ParentTaskID != t1.ID {
 		t.Fatalf("expected child parent_task_id=%s, got %v", t1.ID, t2.ParentTaskID)
 	}
 
-	var t3Deferred client.Task
+	var t3Deferred Task
 	human.mustJSON(&t3Deferred, "task", "create",
 		"--project", "CLI",
 		"--title", "Deferred future task",
@@ -240,7 +241,7 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		"--due-at", futureDue,
 	)
 
-	// task label-add / label-rm
+	// label-add / label-rm
 	out, _ = human.mustOK("task", "label-add", "TASK-1", "urgent")
 	if !strings.Contains(out, "urgent") {
 		t.Fatalf("label-add output = %q", out)
@@ -250,14 +251,13 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("label-rm output = %q", out)
 	}
 
-	// task dep-add / dep-rm
+	// dep-add / query --blocked false / --ready / --include-deferred / dep-rm
 	out, _ = human.mustOK("task", "dep-add", "TASK-1", "TASK-2")
 	if !strings.Contains(out, "TASK-1 depends on 1 task(s)") {
 		t.Fatalf("dep-add output = %q", out)
 	}
 
-	// task query flags: --blocked true, --blocked false, --ready, --tz, --include-deferred, --include
-	var qres client.TaskQueryResult
+	var qres TaskQueryResult
 	human.mustJSON(&qres, "task", "query", "--project", "CLI", "--blocked", "true", "--include", "labels,dependencies,subtasks")
 	if len(qres.Tasks) != 1 || qres.Tasks[0].ID != t1.ID {
 		t.Fatalf("query --blocked true got %+v, want TASK-1", qres.Tasks)
@@ -276,27 +276,20 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("query --ready got %+v, want TASK-2", qres.Tasks)
 	}
 
-	human.mustJSON(&qres, "task", "query", "--project", "CLI", "--include-deferred")
+	human.mustJSON(&qres, "task", "list", "--project", "CLI", "--include-deferred")
 	if len(qres.Tasks) != 3 {
-		t.Fatalf("query --include-deferred len = %d, want 3", len(qres.Tasks))
+		t.Fatalf("task list --include-deferred len = %d, want 3", len(qres.Tasks))
 	}
 
-	// Remove dependency TASK-1 -> TASK-2
 	out, _ = human.mustOK("task", "dep-rm", "TASK-1", "TASK-2")
 	if !strings.Contains(out, "removed dependency TASK-1 -> TASK-2") {
 		t.Fatalf("dep-rm output = %q", out)
 	}
 
-	// task get (text & json)
-	out, _ = human.mustOK("task", "get", "TASK-1", "--include", "labels,subtasks")
-	if !strings.Contains(out, "TASK-1") || !strings.Contains(out, "labels: bug") || !strings.Contains(out, "subtasks: TASK-2") {
-		t.Fatalf("task get text unexpected:\n%s", out)
-	}
-
-	// task patch, assign, unassign, move, complete, reopen
-	out, _ = human.mustOK("task", "patch", "TASK-1", "--title", "Parent task edited")
+	// task edit (alias for patch), assign, unassign, move, complete, reopen
+	out, _ = human.mustOK("task", "edit", "1", "--title", "Parent task edited")
 	if !strings.Contains(out, "Parent task edited") {
-		t.Fatalf("task patch output = %q", out)
+		t.Fatalf("task edit output = %q", out)
 	}
 	out, _ = human.mustOK("task", "assign", "TASK-1", "--assignee", meHuman.Actor.ID)
 	if !strings.Contains(out, meHuman.Actor.ID) {
@@ -310,12 +303,26 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	if !strings.Contains(out, "[in_progress]") {
 		t.Fatalf("task move output = %q", out)
 	}
+
+	// board command shows grouped Kanban columns
+	out, _ = human.mustOK("board", "--project", "CLI")
+	if !strings.Contains(out, "== Backlog") ||
+		!strings.Contains(out, "== Todo (1) ==") ||
+		!strings.Contains(out, "== In Progress (1) ==") ||
+		!strings.Contains(out, "== Done (0) ==") ||
+		!strings.Contains(out, "Parent task edited") {
+		t.Fatalf("board output unexpected:\n%s", out)
+	}
+
 	out, _ = human.mustOK("task", "complete", "TASK-1")
 	if !strings.Contains(out, "[done]") {
 		t.Fatalf("task complete output = %q", out)
 	}
+	out, _ = human.mustOK("board", "--project", "CLI", "--include-closed")
+	if !strings.Contains(out, "== Done (1) ==") {
+		t.Fatalf("board --include-closed output unexpected:\n%s", out)
+	}
 
-	// --include-closed query sees completed TASK-1
 	human.mustJSON(&qres, "task", "query", "--project", "CLI", "--include-closed")
 	foundDone := false
 	for _, tk := range qres.Tasks {
@@ -332,7 +339,7 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("task reopen output = %q", out)
 	}
 
-	// task delete & --include-deleted & restore
+	// delete & --include-deleted & restore
 	out, _ = human.mustOK("task", "delete", t3Deferred.ReadableID)
 	if !strings.Contains(out, "deleted "+t3Deferred.ReadableID) {
 		t.Fatalf("task delete output = %q", out)
@@ -347,19 +354,19 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	if !foundDel {
 		t.Fatalf("expected deleted %s in --include-deleted query", t3Deferred.ReadableID)
 	}
-	var restored client.Task
+	var restored Task
 	human.mustJSON(&restored, "task", "restore", t3Deferred.ReadableID)
 	if restored.DeletedAt != nil {
 		t.Fatalf("expected restored deleted_at=nil")
 	}
 
-	// 5. task comment, comment-edit, comment-delete, events
-	var cmtEv client.Event
+	// 6. task comment, comment-edit, comment-delete, events, wait
+	var cmtEv Event
 	agent.mustJSON(&cmtEv, "task", "comment", "TASK-1", "--body", "Agent comment")
 	if cmtEv.Type != "comment.created" {
 		t.Fatalf("comment event unexpected: %+v", cmtEv)
 	}
-	var editedEv client.Event
+	var editedEv Event
 	agent.mustJSON(&editedEv, "task", "comment-edit", "TASK-1", "--event-id", strconv.FormatInt(cmtEv.ID, 10), "--body", "Agent comment edited")
 	if editedEv.EditedAt == nil {
 		t.Fatalf("expected edited_at set: %+v", editedEv)
@@ -370,7 +377,7 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	}
 
 	var evList struct {
-		Events []client.Event `json:"events"`
+		Events []Event `json:"events"`
 	}
 	human.mustJSON(&evList, "task", "events", "TASK-1", "--after", "0")
 	if len(evList.Events) == 0 {
@@ -378,37 +385,13 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	}
 	lastEventID := evList.Events[len(evList.Events)-1].ID
 
-	// 6. task wait: exit 0 on event, exit 2 on timeout, exit 1 on server error/disconnect
 	code, out, errStr := human.run("task", "wait", "TASK-1", "--after", "0", "--timeout-ms", "0")
 	if code != 0 || strings.TrimSpace(out) == "" {
 		t.Fatalf("wait hit: code=%d out=%q err=%q, want code=0", code, out, errStr)
 	}
-
 	code, out, errStr = human.run("task", "wait", "TASK-1", "--after", strconv.FormatInt(lastEventID, 10), "--timeout-ms", "0")
 	if code != 2 || strings.TrimSpace(out) != "timeout" {
 		t.Fatalf("wait timeout: code=%d out=%q err=%q, want code=2 out=timeout", code, out, errStr)
-	}
-
-	// Concurrent live blocking `convene task wait --timeout-ms 5000` woken by `convene task comment` -> exit 0
-	type waitProcRes struct {
-		code   int
-		out    string
-		errStr string
-	}
-	waitCh := make(chan waitProcRes, 1)
-	go func() {
-		c, o, e := human.run("task", "wait", "TASK-1", "--after", strconv.FormatInt(lastEventID, 10), "--timeout-ms", "5000")
-		waitCh <- waitProcRes{code: c, out: o, errStr: e}
-	}()
-	time.Sleep(150 * time.Millisecond)
-	agent.mustOK("task", "comment", "TASK-1", "--body", "Wake up CLI wait")
-	select {
-	case wres := <-waitCh:
-		if wres.code != 0 || !strings.Contains(wres.out, "Wake up CLI wait") {
-			t.Fatalf("blocking wait wakeup failed: code=%d out=%q err=%q", wres.code, wres.out, wres.errStr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for blocking `convene task wait` to wake up")
 	}
 
 	// Additional CLI flags: --clear-parent, --clear-due, --clear-start, --clear-color, --assignee-me, --unassigned, --q
@@ -426,17 +409,17 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("query --q Parent got %+v, want TASK-1", qres.Tasks)
 	}
 
-	var clearedT2 client.Task
+	var clearedT2 Task
 	human.mustJSON(&clearedT2, "task", "patch", "TASK-2", "--clear-parent")
 	if clearedT2.ParentTaskID != nil {
 		t.Fatalf("expected parent_task_id nil after --clear-parent, got %v", *clearedT2.ParentTaskID)
 	}
-	var clearedT1 client.Task
+	var clearedT1 Task
 	human.mustJSON(&clearedT1, "task", "patch", "TASK-1", "--clear-due", "--clear-start")
 	if clearedT1.DueAt != nil || clearedT1.StartAt != nil {
 		t.Fatalf("expected due_at/start_at nil after --clear-due/--clear-start, got due=%v start=%v", clearedT1.DueAt, clearedT1.StartAt)
 	}
-	var clearedLbl client.Label
+	var clearedLbl Label
 	human.mustJSON(&clearedLbl, "label", "update", "bug", "--clear-color")
 	if clearedLbl.Color != nil {
 		t.Fatalf("expected label color nil after --clear-color, got %v", *clearedLbl.Color)
@@ -448,7 +431,23 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("bulk-complete output unexpected:\n%s", out)
 	}
 
-	// 8. ref upsert, lookup, list, delete
+	// 8. db backup
+	backupPath := filepath.Join(t.TempDir(), "cli-backup.db")
+	out, _ = human.mustOK("db", "backup", "--out", backupPath)
+	if !strings.Contains(out, backupPath) {
+		t.Fatalf("db backup output = %q", out)
+	}
+	bakDB, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open backup sqlite: %v", err)
+	}
+	defer bakDB.Close()
+	var title string
+	if err := bakDB.QueryRow(`SELECT title FROM tasks WHERE id = ?`, t1.ID).Scan(&title); err != nil || title != "Parent task edited" {
+		t.Fatalf("backup task query: title=%q err=%v", title, err)
+	}
+
+	// 9. ref upsert, lookup, list, delete
 	out, _ = human.mustOK("ref", "upsert", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "github", "--external-id", "org/repo#99", "--external-url", "https://github.com/org/repo/issues/99")
 	if !strings.Contains(out, "github:org/repo#99 -> task") {
 		t.Fatalf("ref upsert output = %q", out)
@@ -458,7 +457,7 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("ref lookup output = %q", out)
 	}
 	var refsOut struct {
-		ExternalRefs []client.ExternalRef `json:"external_refs"`
+		ExternalRefs []ExternalRef `json:"external_refs"`
 	}
 	human.mustJSON(&refsOut, "ref", "list", "--entity-type", "task", "--entity-id", "TASK-1")
 	if len(refsOut.ExternalRefs) != 1 {
@@ -467,19 +466,5 @@ func TestCLI_FullLifecycleRealBinary(t *testing.T) {
 	out, _ = human.mustOK("ref", "delete", "--entity-type", "task", "--entity-id", "TASK-1", "--provider", "github", "--external-id", "org/repo#99")
 	if !strings.Contains(out, "deleted ref github:org/repo#99") {
 		t.Fatalf("ref delete output = %q", out)
-	}
-
-	// 9. task wait exit code 1 on server error/disconnect (e.g. non-existent task OR server stopped)
-	code, _, _ = human.run("task", "wait", "TASK-99999", "--after", "0", "--timeout-ms", "0")
-	if code != 1 {
-		t.Fatalf("wait on missing task exit code = %d, want 1", code)
-	}
-
-	if err := srv.Stop(syscall.SIGTERM); err != nil {
-		t.Fatalf("stop server: %v", err)
-	}
-	code, _, _ = human.run("task", "wait", "TASK-1", "--after", "0", "--timeout-ms", "100")
-	if code != 1 {
-		t.Fatalf("wait against stopped server exit code = %d, want 1", code)
 	}
 }

@@ -108,13 +108,13 @@ export function Sidebar({
 
   const isHealthy = health?.status === 'ok' && !healthError;
   const activeProfile = getStoredActorProfile();
-  const isAgentMode = Boolean(me?.actor.profile || activeProfile);
+  const isAgentMode = me?.principal.kind === 'agent' || Boolean(activeProfile);
 
   const applyProfile = (val: string) => {
     const trimmed = val.trim();
     const err = validateActorProfile(trimmed);
     if (err) {
-      toast.error('Invalid profile', { description: err });
+      toast.error('Invalid identity', { description: err });
       return;
     }
     setStoredActorProfile(trimmed);
@@ -122,7 +122,7 @@ export function Sidebar({
     setProfileOpen(false);
     qc.invalidateQueries();
     toast.success(
-      trimmed ? `Acting as agent profile "${trimmed}"` : 'Switched to Human identity'
+      trimmed ? `Acting as "${trimmed}"` : 'Switched to Human identity'
     );
   };
 
@@ -469,7 +469,7 @@ export function Sidebar({
             <button
               type="button"
               className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] cursor-pointer"
-              title="Switch Human / Agent Profile (X-Actor-Profile)"
+              title="Switch Actor Identity (X-Actor-Profile)"
             >
               {me?.actor.avatar_url ? (
                 <img
@@ -507,7 +507,7 @@ export function Sidebar({
                   )}
                 </div>
                 <div className="truncate text-[11px] text-[var(--text-tertiary)]">
-                  {me ? `@${me.actor.handle}` : 'Check Tailscale auth'}
+                  {me ? `@${me.actor.handle}` : 'Disconnected'}
                 </div>
               </div>
             </button>
@@ -516,12 +516,12 @@ export function Sidebar({
             <div className="flex flex-col gap-2.5">
               <div>
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  Actor Profile Switcher
+                  Actor Identity Switcher
                 </div>
                 <p className="text-[11px] text-[var(--text-secondary)]">
                   Sets the <code className="font-mono-id">X-Actor-Profile</code>{' '}
-                  header so you can act as your Human identity or an Agent
-                  profile.
+                  header so you can act directly as an agent identity or return
+                  to your default Human identity.
                 </p>
               </div>
               <div className="flex gap-1.5">
@@ -554,7 +554,7 @@ export function Sidebar({
                 className="flex gap-1.5"
               >
                 <Input
-                  placeholder="Custom profile (e.g. codex)"
+                  placeholder="Custom actor (e.g. codex)"
                   value={profileDraft}
                   onChange={(e) => setProfileDraft(e.target.value)}
                   className="h-7 text-[12px]"

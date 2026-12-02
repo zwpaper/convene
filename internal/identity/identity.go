@@ -11,7 +11,7 @@ import (
 
 const maxProfileLength = 64
 
-// Caller represents the authenticated 2D identity (Principal + Actor) for a request.
+// Caller represents the resolved 1D identity (Principal + Actor) for a request.
 type Caller struct {
 	Principal sqlcgen.Principal `json:"principal"`
 	Actor     sqlcgen.Actor     `json:"actor"`
@@ -30,7 +30,7 @@ func FromContext(ctx context.Context) (Caller, bool) {
 	return c, ok
 }
 
-// ValidateProfile checks that an X-Actor-Profile header value is safe and bounded.
+// ValidateProfile checks that an X-Actor-Profile / --profile value is safe and bounded.
 func ValidateProfile(profile string) error {
 	if profile == "" {
 		return errors.New("profile must not be empty")

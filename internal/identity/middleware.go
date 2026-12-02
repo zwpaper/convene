@@ -5,9 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"mime"
-	"net"
 	"net/http"
+	"os/user"
 	"strings"
 	"time"
 
@@ -15,39 +14,39 @@ import (
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
 
-const tailscaleSource = "tailscale"
+const localSource = "local"
 
-// WhoIsIdentity holds the peer identity returned by a Tailscale WhoIs lookup.
-type WhoIsIdentity struct {
-	LoginName     string
-	DisplayName   string
-	ProfilePicURL string
-	IsTagged      bool
-}
-
-// WhoIsFunc resolves the Tailscale peer identity for an incoming remote address.
-type WhoIsFunc func(ctx context.Context, remoteAddr string) (*WhoIsIdentity, error)
-
-// Config configures the identity middleware.
+// Config configures the local-first identity middleware.
 type Config struct {
-	// Tailscale enables Tailscale identity header extraction (required in v1 when WhoIs is nil).
-	Tailscale bool
-	// TailscaleHost, if non-empty, requires r.Host to match this hostname.
-	TailscaleHost string
-	// AllowAnyRemote disables the loopback-only RemoteAddr check (for tests).
-	AllowAnyRemote bool
-	// WhoIs, when non-nil, authenticates requests via Tailscale WhoIs lookup (embedded tsnet mode)
-	// instead of loopback Tailscale-User-* reverse-proxy headers.
-	WhoIs WhoIsFunc
+	// DefaultActor is the actor external_id used when X-Actor is omitted.
+	// If empty, defaults to the current OS username, falling back to "local".
+	DefaultActor string
+	// DefaultDisplayName is the display name used for the default actor when
+	// X-Actor and X-Actor-Name are omitted.
+	DefaultDisplayName string
 	// ErrorHandler optionally overrides error serialization.
 	ErrorHandler func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string)
 }
 
-// Middleware authenticates incoming HTTP requests via Tailscale WhoIs (embedded tsnet mode)
-// or Tailscale reverse-proxy headers and resolves/upserts the 2D (Principal, Actor) identity
-// into request context.
+// DefaultLocalActor returns the current OS username or "local" if unavailable.
+func DefaultLocalActor() string {
+	if u, err := user.Current(); err == nil {
+		if name := strings.TrimSpace(u.Username); name != "" {
+			return name
+		}
+	}
+	return "local"
+}
+
+// Middleware resolves local-first 1D caller identity from optional X-Actor-Profile,
+// X-Actor, and X-Actor-Name headers (falling back to cfg.DefaultActor for
+// zero-friction local browser access) and injects Caller into context.
 func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
-	decoder := mime.WordDecoder{}
+	defaultActor := strings.TrimSpace(cfg.DefaultActor)
+	if defaultActor == "" {
+		defaultActor = DefaultLocalActor()
+	}
+	defaultDisplayName := strings.TrimSpace(cfg.DefaultDisplayName)
 
 	writeErr := cfg.ErrorHandler
 	if writeErr == nil {
@@ -56,93 +55,28 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if cfg.WhoIs != nil {
-				who, err := cfg.WhoIs(r.Context(), r.RemoteAddr)
-				if err != nil {
-					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "tailscale whois lookup failed")
-					return
-				}
-				if who == nil {
-					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "missing tailscale whois identity")
-					return
-				}
-				if who.IsTagged {
-					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "tagged devices are not permitted")
-					return
-				}
-
-				login := strings.TrimSpace(who.LoginName)
-				if login == "" {
-					writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "missing tailscale login name")
-					return
-				}
-
-				profilePtr, ok := parseActorProfile(w, r, writeErr)
-				if !ok {
-					return
-				}
-
-				humanHandle := deriveHumanHandle(login)
-				displayName := strings.TrimSpace(who.DisplayName)
-				if displayName == "" {
-					displayName = humanHandle
-				}
-
-				var avatarURL *string
-				if pic := strings.TrimSpace(who.ProfilePicURL); pic != "" {
-					avatarURL = &pic
-				}
-
-				caller, err := resolveOrUpsertCaller(r.Context(), s, login, humanHandle, displayName, avatarURL, profilePtr)
-				if err != nil {
-					writeErr(w, r, http.StatusInternalServerError, "identity_resolution_failed", "Internal Server Error", "failed to resolve caller identity")
-					return
-				}
-
-				next.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), caller)))
-				return
-			}
-
-			if !cfg.Tailscale {
-				writeErr(w, r, http.StatusUnauthorized, "identity_mode_disabled", "Unauthorized", "tailscale identity mode is not enabled")
-				return
-			}
-
-			if !cfg.AllowAnyRemote && !isLoopbackRemote(r.RemoteAddr) {
-				writeErr(w, r, http.StatusUnauthorized, "untrusted_remote", "Unauthorized", "requests must originate from loopback")
-				return
-			}
-
-			if cfg.TailscaleHost != "" && !strings.EqualFold(strings.TrimSpace(r.Host), strings.TrimSpace(cfg.TailscaleHost)) {
-				writeErr(w, r, http.StatusUnauthorized, "host_mismatch", "Unauthorized", "request Host does not match TailscaleHost")
-				return
-			}
-
-			login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login"))
-			if login == "" {
-				writeErr(w, r, http.StatusUnauthorized, "unauthorized", "Unauthorized", "missing Tailscale-User-Login header")
-				return
-			}
-
 			profilePtr, ok := parseActorProfile(w, r, writeErr)
 			if !ok {
 				return
 			}
 
-			humanHandle := deriveHumanHandle(login)
+			var actorID, displayName, profile string
+			if profilePtr != nil {
+				profile = *profilePtr
+			} else {
+				rawActor := strings.TrimSpace(r.Header.Get("X-Actor"))
+				actorID = rawActor
+				if actorID == "" {
+					actorID = defaultActor
+				}
 
-			rawName := r.Header.Get("Tailscale-User-Name")
-			displayName := decodeHeaderWord(&decoder, rawName)
-			if displayName == "" {
-				displayName = humanHandle
+				displayName = strings.TrimSpace(r.Header.Get("X-Actor-Name"))
+				if displayName == "" && rawActor == "" && defaultDisplayName != "" {
+					displayName = defaultDisplayName
+				}
 			}
 
-			var avatarURL *string
-			if pic := strings.TrimSpace(r.Header.Get("Tailscale-User-Profile-Pic")); pic != "" {
-				avatarURL = &pic
-			}
-
-			caller, err := resolveOrUpsertCaller(r.Context(), s, login, humanHandle, displayName, avatarURL, profilePtr)
+			caller, err := ResolveLocalCaller(r.Context(), s, actorID, displayName, profile)
 			if err != nil {
 				writeErr(w, r, http.StatusInternalServerError, "identity_resolution_failed", "Internal Server Error", "failed to resolve caller identity")
 				return
@@ -151,6 +85,44 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), caller)))
 		})
 	}
+}
+
+// ResolveLocalCaller performs the 1D principals + actors JIT upsert using
+// source="local", shared by both the direct CLI and HTTP middleware.
+// When profile is non-empty, it is used directly as the 1D agent identity
+// (kind="agent", profile=nil). Otherwise actorExternalID (defaulting to
+// DefaultLocalActor()) resolves as a human identity (kind="human", profile=nil).
+func ResolveLocalCaller(ctx context.Context, st *store.Store, actorExternalID, displayName, profile string) (Caller, error) {
+	var (
+		effectiveID     string
+		effectiveHandle string
+		effectiveName   string
+		kind            string
+	)
+
+	if profile != "" {
+		if err := ValidateProfile(profile); err != nil {
+			return Caller{}, err
+		}
+		effectiveID = profile
+		effectiveHandle = profile
+		effectiveName = profile
+		kind = "agent"
+	} else {
+		extID := strings.TrimSpace(actorExternalID)
+		if extID == "" {
+			extID = DefaultLocalActor()
+		}
+		effectiveID = extID
+		effectiveHandle = sanitizeHandle(extID)
+		effectiveName = strings.TrimSpace(displayName)
+		if effectiveName == "" {
+			effectiveName = effectiveHandle
+		}
+		kind = "human"
+	}
+
+	return resolveOrUpsertCaller(ctx, st, kind, effectiveID, effectiveHandle, effectiveName)
 }
 
 func parseActorProfile(
@@ -174,42 +146,32 @@ func parseActorProfile(
 	return nil, true
 }
 
-func deriveHumanHandle(login string) string {
-	if at := strings.IndexByte(login, '@'); at > 0 {
-		return login[:at]
+func sanitizeHandle(externalID string) string {
+	if at := strings.IndexByte(externalID, '@'); at > 0 {
+		return externalID[:at]
 	}
-	return login
+	return externalID
 }
 
 func resolveOrUpsertCaller(
 	ctx context.Context,
 	s *store.Store,
-	login string,
-	humanHandle string,
-	principalDisplayName string,
-	avatarURL *string,
-	profilePtr *string,
+	kind string,
+	externalID string,
+	handle string,
+	displayName string,
 ) (Caller, error) {
-	actorHandle := humanHandle
-	actorDisplayName := principalDisplayName
-	actorAvatar := avatarURL
-	if profilePtr != nil {
-		actorHandle = humanHandle + "/" + *profilePtr
-		actorDisplayName = *profilePtr
-		actorAvatar = nil
-	}
-
 	rq := s.ReadQueries()
 	principal, pErr := rq.GetPrincipalByExternal(ctx, sqlcgen.GetPrincipalByExternalParams{
-		Source:     tailscaleSource,
-		ExternalID: login,
+		Source:     localSource,
+		ExternalID: externalID,
 	})
-	if pErr == nil && principalMatches(principal, humanHandle, principalDisplayName, avatarURL) {
+	if pErr == nil && principalMatches(principal, kind, handle, displayName) {
 		actor, aErr := rq.GetActorByPrincipalAndProfile(ctx, sqlcgen.GetActorByPrincipalAndProfileParams{
 			PrincipalID: principal.ID,
-			Profile:     profilePtr,
+			Profile:     nil,
 		})
-		if aErr == nil && actorMatches(actor, actorHandle, actorDisplayName, actorAvatar) {
+		if aErr == nil && actorMatches(actor, handle, displayName) {
 			return Caller{Principal: principal, Actor: actor}, nil
 		}
 	}
@@ -218,25 +180,25 @@ func resolveOrUpsertCaller(
 	now := time.Now().UnixMilli()
 	err := s.WithWriteTx(ctx, func(q *sqlcgen.Queries) error {
 		p, err := q.GetPrincipalByExternal(ctx, sqlcgen.GetPrincipalByExternalParams{
-			Source:     tailscaleSource,
-			ExternalID: login,
+			Source:     localSource,
+			ExternalID: externalID,
 		})
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if errors.Is(err, sql.ErrNoRows) || !principalMatches(p, humanHandle, principalDisplayName, avatarURL) {
+		if errors.Is(err, sql.ErrNoRows) || !principalMatches(p, kind, handle, displayName) {
 			pid, idErr := store.NewUUIDv7()
 			if idErr != nil {
 				return idErr
 			}
 			p, err = q.UpsertPrincipal(ctx, sqlcgen.UpsertPrincipalParams{
 				ID:          pid,
-				Kind:        "human",
-				Source:      tailscaleSource,
-				ExternalID:  login,
-				Handle:      humanHandle,
-				DisplayName: principalDisplayName,
-				AvatarUrl:   avatarURL,
+				Kind:        kind,
+				Source:      localSource,
+				ExternalID:  externalID,
+				Handle:      handle,
+				DisplayName: displayName,
+				AvatarUrl:   nil,
 				CreatedAt:   now,
 				UpdatedAt:   now,
 			})
@@ -247,12 +209,12 @@ func resolveOrUpsertCaller(
 
 		a, err := q.GetActorByPrincipalAndProfile(ctx, sqlcgen.GetActorByPrincipalAndProfileParams{
 			PrincipalID: p.ID,
-			Profile:     profilePtr,
+			Profile:     nil,
 		})
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if errors.Is(err, sql.ErrNoRows) || !actorMatches(a, actorHandle, actorDisplayName, actorAvatar) {
+		if errors.Is(err, sql.ErrNoRows) || !actorMatches(a, handle, displayName) {
 			aid, idErr := store.NewUUIDv7()
 			if idErr != nil {
 				return idErr
@@ -260,10 +222,10 @@ func resolveOrUpsertCaller(
 			a, err = q.UpsertActor(ctx, sqlcgen.UpsertActorParams{
 				ID:          aid,
 				PrincipalID: p.ID,
-				Profile:     profilePtr,
-				Handle:      actorHandle,
-				DisplayName: actorDisplayName,
-				AvatarUrl:   actorAvatar,
+				Profile:     nil,
+				Handle:      handle,
+				DisplayName: displayName,
+				AvatarUrl:   nil,
 				CreatedAt:   now,
 				UpdatedAt:   now,
 			})
@@ -281,57 +243,17 @@ func resolveOrUpsertCaller(
 	return result, nil
 }
 
-func principalMatches(p sqlcgen.Principal, handle, displayName string, avatar *string) bool {
-	return p.Kind == "human" &&
+func principalMatches(p sqlcgen.Principal, kind, handle, displayName string) bool {
+	return p.Kind == kind &&
 		p.Handle == handle &&
 		p.DisplayName == displayName &&
-		ptrStrEqual(p.AvatarUrl, avatar)
+		p.AvatarUrl == nil
 }
 
-func actorMatches(a sqlcgen.Actor, handle, displayName string, avatar *string) bool {
+func actorMatches(a sqlcgen.Actor, handle, displayName string) bool {
 	return a.Handle == handle &&
 		a.DisplayName == displayName &&
-		ptrStrEqual(a.AvatarUrl, avatar)
-}
-
-func ptrStrEqual(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func decodeHeaderWord(dec *mime.WordDecoder, raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	decoded, err := dec.DecodeHeader(trimmed)
-	if err != nil {
-		return trimmed
-	}
-	return strings.TrimSpace(decoded)
-}
-
-func isLoopbackRemote(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if host == "" {
-		return false
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else {
-		host = strings.TrimPrefix(host, "[")
-		host = strings.TrimSuffix(host, "]")
-	}
-	if idx := strings.IndexByte(host, '%'); idx != -1 {
-		host = host[:idx]
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+		a.AvatarUrl == nil
 }
 
 func defaultWriteProblem(w http.ResponseWriter, r *http.Request, status int, code, title, detail string) {

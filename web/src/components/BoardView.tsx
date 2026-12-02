@@ -387,7 +387,6 @@ export function BoardView({
                         <ActorChip
                           actor={task.assignee_actor}
                           size="xs"
-                          showVia
                         />
                       )}
                     </div>

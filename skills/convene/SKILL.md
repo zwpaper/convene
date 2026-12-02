@@ -1,37 +1,34 @@
 ---
 name: convene
-description: Coordinate work on a Convene (convened) task tracker over its HTTP API. Use when asked to find, create, claim, update, comment on, reorder, or wait on tasks; when you need to discover what is assigned to you; or when you must reconcile a concurrent edit safely. Covers the identity session checklist, JSON-body recipes for every core workflow, optimistic-concurrency rules, and the failure modes that trip up automated callers.
-compatibility: Requires network access to a running `convened` server reachable through Tailscale Serve, a `curl`-capable shell, and the `CONVENE_URL` plus optional actor-profile environment values described below. The server enforces Tailscale identity headers and loopback-origin requests; direct localhost calls without those headers return 401.
+description: Coordinate work on a Convene task tracker, either over its HTTP API or with the local convene CLI. Use when asked to find, create, claim, update, comment on, reorder, or wait on tasks; when you need to discover what is assigned to you; or when you must reconcile a concurrent edit safely. Covers the identity session checklist, JSON-body recipes for every core workflow, optimistic-concurrency rules, and the failure modes that trip up automated callers.
+compatibility: HTTP usage needs network access to a running `convene serve` server, a `curl`-capable shell, and the `CONVENE_URL` plus optional actor environment values described below. On the same machine you can instead drive the local SQLite database directly with the `convene` CLI, with no server required.
 ---
 
 # Convene — agent workflow
 
-Convene is a Tailscale-authenticated task tracker. Every request authenticates as a
-**(Principal, Actor)** pair and every task mutation is guarded by optimistic concurrency.
-This skill is the day-to-day playbook; it is **HTTP-only** — drive the API directly with `curl`
-and JSON bodies. Load the focused spec you need from [`references/INDEX.md`](references/INDEX.md).
+Convene is a local-first task tracker. Every request resolves to a **(Principal, Actor)** pair and
+every task mutation is guarded by optimistic concurrency. This skill is the day-to-day playbook. It
+works **over HTTP** (drive a running `convene serve` with `curl` and JSON bodies) or, on the same
+machine, **directly with the `convene` CLI**. Load the focused spec you need from
+[`references/INDEX.md`](references/INDEX.md).
 
 ## Session checklist
 
-1. **Know your base URL.** `convened` only accepts requests that arrive from loopback with
-   Tailscale identity headers, so always call the Tailscale Serve URL — never `localhost` directly.
+1. **Pick your transport.**
+   - **Remote / shared** — call a running `convene serve` over HTTP. The server has no
+     authentication, so use the URL you were given: `export CONVENE_URL="http://127.0.0.1:8080"`.
+   - **Same machine** — use the `convene` CLI against the local database; no server or URL is
+     needed, and `--json` gives machine-readable output (e.g. `convene task list --project CONV`).
 
-   ```bash
-   export CONVENE_URL="https://convene.<tailnet>.ts.net"
-   ```
+2. **Act as yourself.** Identity is local-first 1D: `X-Actor-Profile` directly specifies the
+   1D agent identity (overriding `X-Actor` and the server's default local actor). Set
+   `X-Actor-Profile` (e.g. `export CONVENE_ACTOR="planner"`) to act directly as `planner`
+   (`kind: "agent"`, `handle: "planner"`). Without `X-Actor-Profile`, `X-Actor` (defaulting to the
+   server's local actor) resolves as the 1D human identity.
 
-2. **Act as yourself.** When you operate inside a human's Tailscale session, Tailscale Serve
-   injects the human's `Tailscale-User-Login`. Add `X-Actor-Profile: <agent-name>` to authenticate
-   as a distinct agent Actor (handle `<human>/<agent-name>`) instead of the human. Omit it only when
-   you genuinely intend to act as the human.
-
-   ```bash
-   export CONVENE_ACTOR="planner"
-   ```
-
-3. **Confirm identity before writing.** `GET /api/v1/me` returns `{actor, principal}`. Check that
-   `actor.handle` matches the profile you expect; if it is the bare human handle, your
-   `X-Actor-Profile` header is missing.
+3. **Confirm identity before writing.** `GET /api/v1/me` (or `convene me`) returns
+   `{actor, principal}`. Check that `actor.handle` matches the identity you expect; if it shows
+   the default OS user instead of your agent name, your `X-Actor-Profile` header is missing.
 
    ```bash
    curl -sS "$CONVENE_URL/api/v1/me" -H "X-Actor-Profile: $CONVENE_ACTOR"
@@ -179,7 +176,7 @@ Result: `{"reason":"event","events":[…]}` or `{"reason":"timeout","events":[]}
 defaults to 30s when omitted, is capped at 60s, and `timeout_ms: 0` returns immediately
 (non-blocking poll-once).
 
-**`503 shutting_down` is transient.** When `convened` shuts down it cancels in-flight `/wait` calls,
+**`503 shutting_down` is transient.** When the server shuts down it cancels in-flight `/wait` calls,
 which surface as `503` with `code: "shutting_down"` and a `Retry-After: 2` header — or as a bare
 transport disconnect/EOF. Treat both the same: **not** a timeout and **not** a permanent failure.
 Re-issue `/wait` from your last seen `after` event ID (the task's `last_event_id`) with bounded
@@ -226,7 +223,7 @@ backoff; no events are lost.
 - **`/wait` timeouts are not errors.** A timeout returns `200 {"reason":"timeout","events":[]}`. Do
   **not** tight-loop retry — re-issue `/wait` with the same `after` and a sensible timeout, or
   fall back to `/events/query` for a bounded poll.
-- **A `/wait` disconnect or `503 shutting_down` is transient.** On shutdown `convened` cancels
+- **A `/wait` disconnect or `503 shutting_down` is transient.** On shutdown the server cancels
   active `/wait` calls, yielding `503 code:"shutting_down"` (`Retry-After: 2`), a connection reset,
   or `EOF`. Retry from your last seen `after` with bounded backoff; never tight-loop — no events lost.
 

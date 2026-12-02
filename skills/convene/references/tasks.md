@@ -26,7 +26,7 @@ Read [`conventions.md`](conventions.md) for task refs, OCC, and idempotency firs
   `/wait` and `/events/query` instead of issuing a separate read.
 - `created_by_actor` / `updated_by_actor` / `assignee_actor` inline the relevant actors as
   `ActorSummary` objects (`{id, principal_id, kind, handle, display_name, profile, via, avatar_url}`).
-  `via` names the principal handle an agent actor acts on behalf of (`null` for human actors);
+  `kind` is `"human"` or `"agent"` (`profile` and `via` are `null` under 1D identity);
   `assignee_actor` is always present (`null` when unassigned), the other two are omitted when
   unresolvable.
 - `labels`, `dependencies`, `dependents`, `external_refs`, `subtasks` are omitted unless requested

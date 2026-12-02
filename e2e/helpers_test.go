@@ -16,12 +16,34 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zwpaper/convene/internal/httpapi"
+	"github.com/zwpaper/convene/internal/service"
+	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
 
+type (
+	Problem          = httpapi.Problem
+	Principal        = sqlcgen.Principal
+	Actor            = sqlcgen.Actor
+	Project          = sqlcgen.Project
+	Label            = sqlcgen.Label
+	ExternalRef      = sqlcgen.ExternalRef
+	Task             = service.TaskView
+	TaskQueryResult  = service.TaskQueryResult
+	Event            = service.EventView
+	WaitResult       = service.WaitResult
+	BulkTaskResponse = service.BulkTaskResponse
+)
+
+type MeResponse struct {
+	Actor     Actor     `json:"actor"`
+	Principal Principal `json:"principal"`
+}
+
 var (
-	convenedBin string
-	conveneBin  string
-	binTempDir  string
+	conveneBin string
+	binTempDir string
 )
 
 func TestMain(m *testing.M) {
@@ -38,14 +60,7 @@ func TestMain(m *testing.M) {
 	}
 	binTempDir = tmpDir
 
-	convenedBin = filepath.Join(tmpDir, "convened")
 	conveneBin = filepath.Join(tmpDir, "convene")
-
-	if err := buildBinary(repoRoot, "./cmd/convened", convenedBin); err != nil {
-		fmt.Fprintf(os.Stderr, "e2e setup: build convened: %v\n", err)
-		_ = os.RemoveAll(tmpDir)
-		os.Exit(1)
-	}
 	if err := buildBinary(repoRoot, "./cmd/convene", conveneBin); err != nil {
 		fmt.Fprintf(os.Stderr, "e2e setup: build convene: %v\n", err)
 		_ = os.RemoveAll(tmpDir)
@@ -131,16 +146,16 @@ func startServer(t *testing.T, extraFlags ...string) *serverHandle {
 	addr := freeLoopbackAddr(t)
 	dbPath := filepath.Join(t.TempDir(), "convene.db")
 
-	args := []string{"--tailscale", "--listen", addr, "--db", dbPath}
+	args := []string{"serve", "--listen", addr, "--db", dbPath}
 	args = append(args, extraFlags...)
 
 	logs := &syncBuffer{}
-	cmd := exec.Command(convenedBin, args...)
+	cmd := exec.Command(conveneBin, args...)
 	cmd.Stdout = logs
 	cmd.Stderr = logs
 
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start convened: %v", err)
+		t.Fatalf("start convene serve: %v", err)
 	}
 
 	waitCh := make(chan error, 1)
@@ -162,7 +177,7 @@ func startServer(t *testing.T, extraFlags ...string) *serverHandle {
 	t.Cleanup(func() {
 		err := h.Stop(syscall.SIGTERM)
 		if t.Failed() {
-			t.Logf("=== convened logs (pid=%d, stop_err=%v) ===\n%s", h.PID, err, h.Logs())
+			t.Logf("=== convene serve logs (pid=%d, stop_err=%v) ===\n%s", h.PID, err, h.Logs())
 		}
 	})
 
@@ -175,7 +190,7 @@ func startServer(t *testing.T, extraFlags ...string) *serverHandle {
 			if !ok {
 				err = nil
 			}
-			t.Fatalf("convened exited before becoming healthy (err=%v)\nlogs:\n%s", err, h.Logs())
+			t.Fatalf("convene serve exited before becoming healthy (err=%v)\nlogs:\n%s", err, h.Logs())
 		default:
 		}
 
@@ -224,10 +239,9 @@ func (s *serverHandle) Logs() string {
 }
 
 type actorCreds struct {
-	Login   string
+	Actor   string
 	Name    string
 	Profile string
-	Avatar  string
 }
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
@@ -259,17 +273,14 @@ func doHTTP(t *testing.T, baseURL, method, path string, actor *actorCreds, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if actor != nil {
-		if actor.Login != "" {
-			req.Header.Set("Tailscale-User-Login", actor.Login)
+		if actor.Actor != "" {
+			req.Header.Set("X-Actor", actor.Actor)
 		}
 		if actor.Name != "" {
-			req.Header.Set("Tailscale-User-Name", actor.Name)
+			req.Header.Set("X-Actor-Name", actor.Name)
 		}
 		if actor.Profile != "" {
 			req.Header.Set("X-Actor-Profile", actor.Profile)
-		}
-		if actor.Avatar != "" {
-			req.Header.Set("Tailscale-User-Profile-Pic", actor.Avatar)
 		}
 	}
 	for k, v := range headers {

@@ -4,7 +4,7 @@ Cross-cutting rules for the HTTP API. Read this before the per-domain specs.
 
 ## Base path, bodies, time
 
-- All routes are relative to the server root, e.g. `https://convene.<tailnet>.ts.net/api/v1/tasks`.
+- All routes are relative to the server root, e.g. `http://127.0.0.1:8080/api/v1/tasks`.
 - Request bodies are JSON (`Content-Type: application/json`); responses are `application/json`.
 - Errors are `application/problem+json` (RFC 9457).
 - **Body limit:** 2 MiB. An unreadable or oversized body → `400 invalid_body`.
@@ -15,17 +15,16 @@ Cross-cutting rules for the HTTP API. Read this before the per-domain specs.
 
 ## Identity headers
 
-Every `/api/v1/*` route requires a **loopback** origin and Tailscale identity headers (front the
-server with Tailscale Serve).
+Every `/api/v1/*` route resolves a **local-first** caller identity from optional headers, falling
+back to the server's local actor. No external identity provider is required.
 
 | Header | Required | Meaning |
 | --- | --- | --- |
-| `Tailscale-User-Login` | yes | Human login injected by Tailscale. Missing → `401 unauthorized`. |
-| `X-Actor-Profile` | optional | Names the acting agent. At most **one** value; must be non-empty, ≤64 chars, and contain no whitespace, control characters, `+`, or `]`. |
-| `Tailscale-User-Name` | optional | Human display name (RFC 2047 encoded words are decoded). |
-| `Tailscale-User-Profile-Pic` | optional | Human avatar URL. |
+| `X-Actor-Profile` | no | Directly specifies the 1D agent identity (overrides `X-Actor` and the default local actor). At most **one** value; must be non-empty, ≤64 chars, and contain no whitespace, control characters, `+`, or `]`. An empty or invalid value → `400 invalid_actor_profile`. |
+| `X-Actor` | no | Human actor external id when `X-Actor-Profile` is omitted. Defaults to the server's local actor (`--actor`, else the OS user, else `local`). |
+| `X-Actor-Name` | no | Human actor display name when `X-Actor-Profile` is omitted. Defaults to the sanitized `X-Actor` handle. |
 
-Full identity resolution and auth-failure codes are in [`identity.md`](identity.md).
+Full identity resolution is in [`identity.md`](identity.md).
 
 ## Task references
 
@@ -96,9 +95,8 @@ appear where noted.
 | `400` | `validation_error` | Bad field/ref/sort/filter; may include `details`. |
 | `400` | `invalid_json` | Body missing or malformed JSON. |
 | `400` | `invalid_body` | Body unreadable or larger than 2 MiB. |
-| `400` | `invalid_actor_profile` | Duplicate/invalid `X-Actor-Profile`. |
-| `401` | `unauthorized` | Missing/invalid identity. |
-| `401` | `identity_mode_disabled` / `untrusted_remote` / `host_mismatch` | Request not accepted by the identity middleware. |
+| `400` | `invalid_actor_profile` | Empty, duplicate, or invalid `X-Actor-Profile`. |
+| `401` | `unauthorized` | Internal invariant: the request reached a handler without a resolved caller. |
 | `404` | `not_found` | Unknown task, project, label, or external ref. |
 | `409` | `conflict` | Duplicate project key, duplicate external ref, label rename collision, restoring a non-deleted task, or editing/deleting a non-comment. |
 | `412` | `version_conflict` | Stale `If-Match`; includes `hint` and `current`. |
@@ -108,4 +106,4 @@ appear where noted.
 | `428` | `precondition_required` | Missing `If-Match` on a mutating endpoint. |
 | `500` | `internal_error` | Unexpected server failure. |
 | `500` | `identity_resolution_failed` | Identity middleware could not persist/resolve the caller. |
-| `503` | `shutting_down` | `convened` is shutting down; a `/wait` call was cancelled (`Retry-After: 2`). |
+| `503` | `shutting_down` | The server is shutting down; a `/wait` call was cancelled (`Retry-After: 2`). |
