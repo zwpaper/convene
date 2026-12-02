@@ -43,6 +43,23 @@ This produces two binaries: `convened` (the server) and `convene` (an optional C
 testing and human ergonomics). Requires Go 1.26+. The pure-Go SQLite driver
 (`modernc.org/sqlite`) keeps `CGO_ENABLED=0` builds working.
 
+## Web UI (`web/`)
+
+A Vite + React client lives in [`web/`](web/) and talks to `convened` over the same
+Tailscale-authenticated HTTP API. It needs [Bun](https://bun.sh/) and a running server.
+
+```bash
+cd web
+bun install
+CONVENE_DEV_TAILSCALE_LOGIN=ada@example.com bun run dev   # Vite dev server on :5173
+bun run build                                             # production bundle into web/dist
+```
+
+The dev server proxies `/api` and `/healthz` to `CONVENE_API_URL` (default
+`http://127.0.0.1:8080`) and injects `CONVENE_DEV_TAILSCALE_LOGIN` as the
+`Tailscale-User-Login` header, so you can iterate without Tailscale Serve. `bun run build`
+emits static assets that any file server can host.
+
 ## Run
 
 ```bash
