@@ -27,6 +27,7 @@ type cliOptions struct {
 	cwd        string
 	jsonOutput bool
 	output     string
+	jsonHint   bool
 }
 
 func defaultCLIOptions() cliOptions {
@@ -44,9 +45,72 @@ func registerGlobalFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.StringVar(&opts.output, "output", opts.output, "Output format: text or json")
 }
 
+func hasJSONFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "-json" {
+			return true
+		}
+		if strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json=") {
+			_, val, _ := strings.Cut(a, "=")
+			if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil && b {
+				return true
+			}
+		}
+		if strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "-output=") {
+			_, val, _ := strings.Cut(a, "=")
+			if strings.TrimSpace(val) == "json" {
+				return true
+			}
+		}
+		if a == "--output" || a == "-output" {
+			if i+1 < len(args) && strings.TrimSpace(args[i+1]) == "json" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSONErrorMode(opts *cliOptions) bool {
+	return opts != nil && (opts.output == "json" || opts.jsonOutput || opts.jsonHint)
+}
+
+func writeCLIErrorJSON(code, msg string, stderr io.Writer) int {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]string{
+		"code":  code,
+		"error": msg,
+	})
+	_, _ = io.Copy(stderr, &buf)
+	return 2
+}
+
+func writeUsageError(msg string, opts *cliOptions, stderr io.Writer) int {
+	if isJSONErrorMode(opts) {
+		return writeCLIErrorJSON("usage_error", msg, stderr)
+	}
+	fmt.Fprintf(stderr, "error: %s\n", msg)
+	return 2
+}
+
+func writeFlagError(msg string, opts *cliOptions, stderr io.Writer) int {
+	if isJSONErrorMode(opts) {
+		return writeCLIErrorJSON("flag_error", msg, stderr)
+	}
+	fmt.Fprintf(stderr, "error: %s\n", msg)
+	return 2
+}
+
 func validateOutputFlag(opts *cliOptions, stderr io.Writer) bool {
 	if opts.output != "text" && opts.output != "json" {
-		fmt.Fprintf(stderr, "error: invalid --output %q (expected text or json)\n", opts.output)
+		writeUsageError(fmt.Sprintf("invalid --output %q (expected text or json)", opts.output), opts, stderr)
 		return false
 	}
 	if opts.jsonOutput {
@@ -177,8 +241,18 @@ func newSubFlagSet(name string, opts *cliOptions, stderr io.Writer) *flag.FlagSe
 }
 
 func parseMixed(fs *flag.FlagSet, args []string, opts *cliOptions, stderr io.Writer) ([]string, int) {
+	if hasJSONFlag(args) {
+		opts.jsonHint = true
+	}
+	if isJSONErrorMode(opts) {
+		fs.SetOutput(io.Discard)
+		fs.Usage = func() {}
+	}
 	pos, err := parseInterspersedFlags(fs, args)
 	if err != nil {
+		if isJSONErrorMode(opts) {
+			return nil, writeFlagError(err.Error(), opts, stderr)
+		}
 		return nil, 2
 	}
 	if !validateOutputFlag(opts, stderr) {
@@ -214,12 +288,22 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 			}
 			continue
 		}
+		_, isOptBool := f.Value.(*optBoolFlag)
 		isBool := false
 		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
 			isBool = true
 		}
 		if hasEq {
 			flagArgs = append(flagArgs, a)
+		} else if isOptBool {
+			if i+1 < len(args) && (!strings.HasPrefix(args[i+1], "-") || args[i+1] == "-") {
+				// Fold any non-flag token into --flag=<next>: valid bools parse cleanly,
+				// and invalid values (e.g. "bogus") are rejected by flag.FlagSet.Parse with exit 2.
+				flagArgs = append(flagArgs, a+"="+args[i+1])
+				i++
+			} else {
+				flagArgs = append(flagArgs, a)
+			}
 		} else if isBool {
 			if i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
 				flagArgs = append(flagArgs, a+"="+strings.ToLower(args[i+1]))

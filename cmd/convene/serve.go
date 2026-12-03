@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -44,8 +43,7 @@ func runServe(opts *cliOptions, args []string, _ io.Writer, stderr io.Writer) in
 	}
 
 	if idempotencyTTL < 0 {
-		fmt.Fprintln(stderr, "error: --idempotency-ttl must be >= 0")
-		return 2
+		return writeUsageError("--idempotency-ttl must be >= 0", opts, stderr)
 	}
 
 	dbPath, err := resolveDBPath(opts.db, opts.cwd)

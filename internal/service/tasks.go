@@ -2171,6 +2171,9 @@ func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventI
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	pollTicker := time.NewTicker(250 * time.Millisecond)
+	defer pollTicker.Stop()
+
 	for {
 		select {
 		case <-s.shutdownCh:
@@ -2180,6 +2183,14 @@ func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventI
 		case <-timer.C:
 			return WaitResult{Reason: "timeout", Events: []EventView{}}, nil
 		case <-ch:
+			events, err = queryEvents()
+			if err != nil {
+				return WaitResult{}, err
+			}
+			if len(events) > 0 {
+				return WaitResult{Reason: "event", Events: events}, nil
+			}
+		case <-pollTicker.C:
 			events, err = queryEvents()
 			if err != nil {
 				return WaitResult{}, err

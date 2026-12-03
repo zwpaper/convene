@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -1648,5 +1649,120 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for in-flight /wait 503 response after SIGTERM")
+	}
+}
+
+func TestHTTP_CrossProcessWaitAndQueryValidation(t *testing.T) {
+	srv := startServer(t)
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
+
+	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
+		"key":  "XPW",
+		"name": "Cross Proc Wait",
+	}, nil)
+	assertStatus(t, resp, http.StatusCreated, "create XPW")
+	_ = resp.Body.Close()
+
+	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks", ada, map[string]any{
+		"project_id": "XPW",
+		"title":      "Wait over HTTP for CLI write",
+	}, nil)
+	assertStatus(t, resp, http.StatusCreated, "create TASK-1")
+	var task Task
+	readJSONResp(t, resp, &task)
+
+	// Query validation: negative limit and out-of-range priority -> 400 validation_error.
+	for _, body := range []map[string]any{
+		{"project_id": "XPW", "limit": -1},
+		{"project_id": "XPW", "priorities": []int{-1}},
+		{"project_id": "XPW", "priorities": []int{5}},
+	} {
+		resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/query", ada, body, nil)
+		assertStatus(t, resp, http.StatusBadRequest, fmt.Sprintf("invalid query %+v", body))
+		var prob Problem
+		readJSONResp(t, resp, &prob)
+		if prob.Code != "validation_error" {
+			t.Fatalf("query %+v code = %q, want validation_error", body, prob.Code)
+		}
+	}
+
+	// Query by TASK-1 finds TASK-1 even when title/description don't mention TASK-1.
+	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/tasks/query", ada, map[string]any{
+		"project_id": "XPW",
+		"query":      "TASK-1",
+	}, nil)
+	assertStatus(t, resp, http.StatusOK, "query TASK-1")
+	var qres TaskQueryResult
+	readJSONResp(t, resp, &qres)
+	if len(qres.Tasks) != 1 || qres.Tasks[0].ID != task.ID {
+		t.Fatalf("query TASK-1 got %+v, want [%s]", qres.Tasks, task.ID)
+	}
+
+	// Hold HTTP POST /api/v1/tasks/TASK-1/wait open on convene serve,
+	// 200ms later write a comment via a separate `convene task comment` CLI process directly to SQLite.
+	type waitHTTPRes struct {
+		res WaitResult
+		dur time.Duration
+		err error
+	}
+	waitCh := make(chan waitHTTPRes, 1)
+	go func() {
+		start := time.Now()
+		body, _ := json.Marshal(map[string]any{
+			"after":      task.LastEventID,
+			"timeout_ms": 5000,
+		})
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/v1/tasks/"+task.ReadableID+"/wait", strings.NewReader(string(body)))
+		if err != nil {
+			waitCh <- waitHTTPRes{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Actor-Email", ada.Email)
+		req.Header.Set("X-Actor-Name", ada.Name)
+		r, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			waitCh <- waitHTTPRes{err: err}
+			return
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			waitCh <- waitHTTPRes{err: fmt.Errorf("wait HTTP %d", r.StatusCode)}
+			return
+		}
+		var wr WaitResult
+		if err := json.NewDecoder(r.Body).Decode(&wr); err != nil {
+			waitCh <- waitHTTPRes{err: err}
+			return
+		}
+		waitCh <- waitHTTPRes{res: wr, dur: time.Since(start)}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+
+	cmd := exec.Command(conveneBin, "--db", srv.DBPath, "task", "comment", task.ReadableID, "--body", "cli-to-http-cross-proc")
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_EMAIL=claude@agent.local",
+		"GIT_AUTHOR_NAME=Claude",
+		"GIT_COMMITTER_EMAIL=",
+		"GIT_COMMITTER_NAME=",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cli comment failed: %v\n%s", err, string(out))
+	}
+
+	select {
+	case wres := <-waitCh:
+		if wres.err != nil {
+			t.Fatalf("HTTP cross-proc wait failed: %v", wres.err)
+		}
+		if wres.dur >= 3*time.Second {
+			t.Fatalf("HTTP cross-proc wait took %v, expected wakeup well before 5s timeout", wres.dur)
+		}
+		if wres.res.Reason != "event" || len(wres.res.Events) == 0 || !strings.Contains(wres.res.Events[0].Payload, "cli-to-http-cross-proc") {
+			t.Fatalf("unexpected HTTP cross-proc wait result: %+v", wres.res)
+		}
+	case <-time.After(4500 * time.Millisecond):
+		t.Fatal("timed out waiting for HTTP /wait cross-process wakeup")
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -20,6 +22,8 @@ const (
 
 // ErrInvalidQuery indicates a caller-supplied task query is malformed.
 var ErrInvalidQuery = errors.New("invalid query")
+
+var taskRefQueryRe = regexp.MustCompile(`(?i)^(?:TASK-|#)(\d+)$`)
 
 const blockedSubquery = `EXISTS (
 	SELECT 1
@@ -126,8 +130,11 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 		return TaskQueryResult{}, err
 	}
 
+	if q.Limit < 0 {
+		return TaskQueryResult{}, fmt.Errorf("%w: limit must be non-negative", ErrInvalidQuery)
+	}
 	limit := q.Limit
-	if limit <= 0 {
+	if limit == 0 {
 		limit = defaultTaskQueryLimit
 	} else if limit > maxTaskQueryLimit {
 		limit = maxTaskQueryLimit
@@ -179,6 +186,9 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 	if len(q.Priorities) > 0 {
 		placeholders := make([]string, len(q.Priorities))
 		for i, p := range q.Priorities {
+			if p < 0 || p > 4 {
+				return TaskQueryResult{}, fmt.Errorf("%w: priority %d must be between 0 and 4", ErrInvalidQuery, p)
+			}
 			placeholders[i] = "?"
 			args = append(args, p)
 		}
@@ -294,11 +304,23 @@ func (s *Store) QueryTasks(ctx context.Context, q TaskQuery) (TaskQueryResult, e
 		}
 	}
 
-	ftsQuery := BuildFTS5Query(q.Query)
+	trimmedQuery := strings.TrimSpace(q.Query)
+	ftsQuery := BuildFTS5Query(trimmedQuery)
 	if ftsQuery != "" {
-		joins = append(joins, "JOIN tasks_fts ON tasks_fts.rowid = t.rowid")
-		where = append(where, "tasks_fts MATCH ?")
-		args = append(args, ftsQuery)
+		if m := taskRefQueryRe.FindStringSubmatch(trimmedQuery); len(m) == 2 {
+			if num, parseErr := strconv.ParseInt(m[1], 10, 64); parseErr == nil && num > 0 {
+				where = append(where, "(t.number = ? OR t.rowid IN (SELECT rowid FROM tasks_fts WHERE tasks_fts MATCH ?))")
+				args = append(args, num, ftsQuery)
+			} else {
+				joins = append(joins, "JOIN tasks_fts ON tasks_fts.rowid = t.rowid")
+				where = append(where, "tasks_fts MATCH ?")
+				args = append(args, ftsQuery)
+			}
+		} else {
+			joins = append(joins, "JOIN tasks_fts ON tasks_fts.rowid = t.rowid")
+			where = append(where, "tasks_fts MATCH ?")
+			args = append(args, ftsQuery)
+		}
 	}
 
 	if q.Cursor != "" {

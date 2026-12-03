@@ -301,10 +301,13 @@ func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 		wantID string
 	}{
 		{name: "--blocked false", args: []string{"task", "query", "--project", "BOOL", "--blocked", "false"}, wantID: "TASK-1"},
+		{name: "--blocked 0", args: []string{"task", "list", "--project", "BOOL", "--blocked", "0"}, wantID: "TASK-1"},
 		{name: "--blocked=false", args: []string{"task", "query", "--project", "BOOL", "--blocked=false"}, wantID: "TASK-1"},
 		{name: "--blocked true", args: []string{"task", "query", "--project", "BOOL", "--blocked", "true"}, wantID: "TASK-2"},
+		{name: "--blocked 1", args: []string{"task", "list", "--project", "BOOL", "--blocked", "1"}, wantID: "TASK-2"},
 		{name: "--blocked=true", args: []string{"task", "query", "--project", "BOOL", "--blocked=true"}, wantID: "TASK-2"},
 		{name: "bare --blocked", args: []string{"task", "query", "--project", "BOOL", "--blocked"}, wantID: "TASK-2"},
+		{name: "bare --blocked before flag", args: []string{"task", "list", "--blocked", "--project", "BOOL"}, wantID: "TASK-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out, errStr := exec(tc.args...)
@@ -326,12 +329,34 @@ func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "--blocked bogus", args: []string{"task", "list", "--project", "BOOL", "--blocked", "bogus"}},
+		{name: "--archived bogus", args: []string{"project", "update", "BOOL", "--archived", "bogus"}},
+		{name: "--archived followed by positional", args: []string{"project", "update", "--archived", "BOOL"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, errStr := exec(tc.args...)
+			if code != 2 {
+				t.Fatalf("%v got code=%d, want 2 (err=%q)", tc.args, code, errStr)
+			}
+			var errObj map[string]string
+			if err := json.Unmarshal([]byte(errStr), &errObj); err != nil || errObj["code"] != "flag_error" {
+				t.Fatalf("%v stderr = %q, want JSON flag_error (unmarshal err=%v)", tc.args, errStr, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
 		name         string
 		args         []string
 		wantArchived bool
 	}{
-		{name: "bare --archived", args: []string{"project", "update", "--archived", "BOOL"}, wantArchived: true},
+		{name: "bare --archived at end", args: []string{"project", "update", "BOOL", "--archived"}, wantArchived: true},
 		{name: "--archived false", args: []string{"project", "update", "--archived", "false", "BOOL"}, wantArchived: false},
+		{name: "bare --archived before flag", args: []string{"project", "update", "--archived", "--name", "Bool Test", "BOOL"}, wantArchived: true},
+		{name: "--archived 0", args: []string{"project", "update", "BOOL", "--archived", "0"}, wantArchived: false},
 		{name: "--archived true", args: []string{"project", "update", "BOOL", "--archived", "true"}, wantArchived: true},
 		{name: "--archived=false", args: []string{"project", "update", "BOOL", "--archived=false"}, wantArchived: false},
 		{name: "--archived=true", args: []string{"project", "update", "BOOL", "--archived=true"}, wantArchived: true},
@@ -619,5 +644,174 @@ func TestCLIDisplayPolishHierarchyAndHandles(t *testing.T) {
 		t.Fatalf("task events: %d %s", code, errStr)
 	} else if !strings.Contains(out, "actor=@alice") {
 		t.Fatalf("expected actor=@alice in task events, got:\n%s", out)
+	}
+}
+
+func TestCLIJSONUsageAndFlagErrors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "json-err.db")
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode string
+	}{
+		{name: "no command with --json", args: []string{"--json"}, wantCode: "usage_error"},
+		{name: "unknown command with --json", args: []string{"nope", "--json"}, wantCode: "usage_error"},
+		{name: "unknown global flag with --json", args: []string{"--bogus-global", "--json"}, wantCode: "flag_error"},
+		{name: "unknown subcommand flag with trailing --json", args: []string{"--db", dbPath, "task", "list", "--bogus", "--json"}, wantCode: "flag_error"},
+		{name: "unknown subcommand flag with --output=json", args: []string{"--db", dbPath, "task", "list", "--output=json", "--bogus"}, wantCode: "flag_error"},
+		{name: "unknown subcommand flag with --output json", args: []string{"--db", dbPath, "task", "list", "--output", "json", "--bogus"}, wantCode: "flag_error"},
+		{name: "invalid bool flag with --json", args: []string{"--db", dbPath, "task", "list", "--blocked", "bogus", "--json"}, wantCode: "flag_error"},
+		{name: "missing required args task create", args: []string{"--db", dbPath, "--json", "task", "create", "--project", "APP"}, wantCode: "usage_error"},
+		{name: "missing task ref on get", args: []string{"--db", dbPath, "task", "get", "--json"}, wantCode: "usage_error"},
+		{name: "missing subcommand on project", args: []string{"--db", dbPath, "--json", "project"}, wantCode: "usage_error"},
+		{name: "unknown task subcommand", args: []string{"--db", dbPath, "task", "not-a-cmd", "--json"}, wantCode: "usage_error"},
+		{name: "invalid --output with --json", args: []string{"--db", dbPath, "task", "list", "--output", "xml", "--json"}, wantCode: "usage_error"},
+		{name: "serve negative idempotency-ttl", args: []string{"--db", dbPath, "serve", "--idempotency-ttl", "-1s", "--json"}, wantCode: "usage_error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := run(tc.args, &out, &errBuf)
+			if code != 2 {
+				t.Fatalf("args=%v code=%d, want 2 (stdout=%q stderr=%q)", tc.args, code, out.String(), errBuf.String())
+			}
+			var payload map[string]string
+			if err := json.Unmarshal(errBuf.Bytes(), &payload); err != nil {
+				t.Fatalf("args=%v stderr is not valid JSON: %v\nstderr=%q", tc.args, err, errBuf.String())
+			}
+			if payload["code"] != tc.wantCode || strings.TrimSpace(payload["error"]) == "" {
+				t.Fatalf("args=%v payload=%+v, want code=%q and non-empty error", tc.args, payload, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestCLIBulkCompleteExitCodeOnFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "bulk-exit.db")
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
+
+	exec := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		full := append([]string{"--db", dbPath}, args...)
+		code := run(full, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := exec("project", "create", "--key", "BLK", "--name", "Bulk"); code != 0 {
+		t.Fatalf("project create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "BLK", "--title", "First"); code != 0 {
+		t.Fatalf("task 1: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "BLK", "--title", "Second"); code != 0 {
+		t.Fatalf("task 2: %d %s", code, errStr)
+	}
+
+	// Partial failure with explicit stale version -> outputs all results, exits 1 (text mode).
+	code, out, errStr := exec("task", "bulk-complete", "TASK-1:v1", "TASK-2:v99")
+	if code != 1 {
+		t.Fatalf("bulk-complete stale version text mode code=%d, want 1 (out=%q err=%q)", code, out, errStr)
+	}
+	if !strings.Contains(out, "[0] ok TASK-1 -> done") || !strings.Contains(out, "[1] error (412 version_conflict)") {
+		t.Fatalf("bulk-complete text output missing expected items:\n%s", out)
+	}
+
+	// Partial failure with missing ref (no :version) -> still records failed item in batch and exits 1 (JSON mode).
+	code, out, errStr = exec("--json", "task", "bulk-complete", "TASK-2", "TASK-999")
+	if code != 1 {
+		t.Fatalf("bulk-complete missing ref json mode code=%d, want 1 (out=%q err=%q)", code, out, errStr)
+	}
+	var res service.BulkTaskResponse
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("bulk-complete json invalid: %v\n%s", err, out)
+	}
+	if len(res.Results) != 2 || !res.Results[0].OK || res.Results[1].OK || res.Results[1].Status != http.StatusNotFound {
+		t.Fatalf("bulk-complete results unexpected: %+v", res.Results)
+	}
+
+	// All succeeding -> exit 0.
+	if code, _, errStr := exec("task", "reopen", "TASK-1"); code != 0 {
+		t.Fatalf("reopen TASK-1: %d %s", code, errStr)
+	}
+	code, out, errStr = exec("task", "bulk-complete", "TASK-1")
+	if code != 0 || !strings.Contains(out, "ok TASK-1 -> done") {
+		t.Fatalf("bulk-complete all-ok code=%d out=%q err=%q", code, out, errStr)
+	}
+}
+
+func TestCLIBoardIncludeDeferredAndQueryValidationSearch(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "board-query.db")
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
+
+	exec := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		full := append([]string{"--db", dbPath}, args...)
+		code := run(full, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := exec("project", "create", "--key", "BRD", "--name", "Board"); code != 0 {
+		t.Fatalf("project create: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "BRD", "--title", "Active task"); code != 0 {
+		t.Fatalf("task 1: %d %s", code, errStr)
+	}
+	futureStart := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	if code, _, errStr := exec("task", "create", "--project", "BRD", "--title", "Future task", "--start-at", futureStart); code != 0 {
+		t.Fatalf("task 2: %d %s", code, errStr)
+	}
+
+	// Default board hides deferred task.
+	code, out, errStr := exec("board", "--project", "BRD")
+	if code != 0 {
+		t.Fatalf("board: %d %s", code, errStr)
+	}
+	if strings.Contains(out, "Future task") || strings.Contains(out, "DEFERRED") {
+		t.Fatalf("default board should hide deferred task:\n%s", out)
+	}
+
+	// board --include-deferred shows deferred task with DEFERRED tag.
+	code, out, errStr = exec("board", "--project", "BRD", "--include-deferred")
+	if code != 0 {
+		t.Fatalf("board --include-deferred: %d %s", code, errStr)
+	}
+	if !strings.Contains(out, "Future task") || !strings.Contains(out, "DEFERRED") {
+		t.Fatalf("board --include-deferred should show DEFERRED tag:\n%s", out)
+	}
+
+	// Query validation: negative --limit and out-of-range --priority fail with validation_error.
+	for _, args := range [][]string{
+		{"--json", "task", "list", "--project", "BRD", "--limit", "-5"},
+		{"--json", "task", "list", "--project", "BRD", "--priority", "9"},
+	} {
+		code, _, errStr := exec(args...)
+		if code != 1 {
+			t.Fatalf("%v code=%d, want 1 (err=%q)", args, code, errStr)
+		}
+		var errObj map[string]any
+		if err := json.Unmarshal([]byte(errStr), &errObj); err != nil || errObj["code"] != "validation_error" {
+			t.Fatalf("%v stderr=%q, want validation_error", args, errStr)
+		}
+	}
+
+	// --q TASK-1 and --q #1 find TASK-1 even though its title doesn't mention TASK-1.
+	for _, q := range []string{"TASK-1", "task-1", "#1"} {
+		code, out, errStr := exec("--json", "task", "list", "--project", "BRD", "--q", q)
+		if code != 0 {
+			t.Fatalf("task list --q %s: %d %s", q, code, errStr)
+		}
+		var res service.TaskQueryResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(res.Tasks) != 1 || res.Tasks[0].ReadableID != "TASK-1" {
+			t.Fatalf("task list --q %s got %+v, want [TASK-1]", q, res.Tasks)
+		}
 	}
 }

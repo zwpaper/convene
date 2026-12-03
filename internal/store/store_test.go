@@ -1335,3 +1335,45 @@ func TestListBlockedTaskIDsAndQueryStatusValidation(t *testing.T) {
 		t.Fatalf("ListBlockedTaskIDs(nil) = (%+v, %v)", emptyMap, err)
 	}
 }
+
+func TestQueryValidationAndTaskRefSearch(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	_, actor, project := seedActorAndProject(t, s)
+	now := time.Now().UnixMilli()
+
+	t1 := createTaskHelper(t, s, project.ID, actor.ID, "First alpha task", "No number in text", "todo", 1, nil, nil, 1.0, now)
+	_ = createTaskHelper(t, s, project.ID, actor.ID, "Second beta task", "Mentions TASK-99 in body", "todo", 2, nil, nil, 2.0, now+1)
+
+	// Negative limit -> ErrInvalidQuery.
+	if _, err := s.QueryTasks(ctx, store.TaskQuery{Limit: -1}); !errors.Is(err, store.ErrInvalidQuery) {
+		t.Fatalf("QueryTasks(Limit: -1) err = %v, want ErrInvalidQuery", err)
+	}
+
+	// Out-of-range priorities -> ErrInvalidQuery.
+	for _, badP := range []int64{-1, 5, 99} {
+		if _, err := s.QueryTasks(ctx, store.TaskQuery{Priorities: []int64{badP}}); !errors.Is(err, store.ErrInvalidQuery) {
+			t.Fatalf("QueryTasks(Priorities: [%d]) err = %v, want ErrInvalidQuery", badP, err)
+		}
+	}
+
+	// TASK-n (case-insensitive) and #n search finds task by number even when title/description doesn't contain it.
+	for _, q := range []string{"TASK-1", "task-1", "#1", "  TASK-1  "} {
+		res, err := s.QueryTasks(ctx, store.TaskQuery{Query: q})
+		if err != nil {
+			t.Fatalf("QueryTasks(%q) err = %v", q, err)
+		}
+		if len(res.Tasks) != 1 || res.Tasks[0].ID != t1.ID {
+			t.Fatalf("QueryTasks(%q) = %+v, want [%s]", q, res.Tasks, t1.ID)
+		}
+	}
+
+	// TASK-99 still matches task 2 via FTS5 even though task 99 doesn't exist.
+	res, err := s.QueryTasks(ctx, store.TaskQuery{Query: "TASK-99"})
+	if err != nil {
+		t.Fatalf("QueryTasks(TASK-99) err = %v", err)
+	}
+	if len(res.Tasks) != 1 || res.Tasks[0].Number != 2 {
+		t.Fatalf("QueryTasks(TASK-99) = %+v, want task #2", res.Tasks)
+	}
+}

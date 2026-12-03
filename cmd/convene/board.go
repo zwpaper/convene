@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/zwpaper/convene/internal/service"
 	"github.com/zwpaper/convene/internal/store"
@@ -19,11 +20,13 @@ type boardColumn struct {
 func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	fs := newSubFlagSet("board", opts, stderr)
 	var (
-		project       string
-		includeClosed bool
+		project         string
+		includeClosed   bool
+		includeDeferred bool
 	)
 	fs.StringVar(&project, "project", "", "Filter by project ID or key")
 	fs.BoolVar(&includeClosed, "include-closed", false, "Include done and cancelled tasks")
+	fs.BoolVar(&includeDeferred, "include-deferred", false, "Include future-deferred tasks (start_at > now)")
 	pos, code := parseMixed(fs, args, opts, stderr)
 	if code != 0 {
 		return code
@@ -43,11 +46,12 @@ func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 	for {
 		res, err := app.svc.QueryTasks(ctx, app.caller, service.TaskQueryInput{
 			TaskQuery: store.TaskQuery{
-				ProjectID:     project,
-				IncludeClosed: includeClosed,
-				Sort:          "position:asc",
-				Limit:         200,
-				Cursor:        cursor,
+				ProjectID:       project,
+				IncludeClosed:   includeClosed,
+				IncludeDeferred: includeDeferred,
+				Sort:            "position:asc",
+				Limit:           200,
+				Cursor:          cursor,
 			},
 		})
 		if err != nil {
@@ -91,6 +95,7 @@ func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 		}, stdout)
 	}
 
+	nowMs := time.Now().UnixMilli()
 	for i, col := range columns {
 		if i > 0 {
 			fmt.Fprintln(stdout)
@@ -120,6 +125,9 @@ func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			}
 			if t.IsBlocked {
 				tags = append(tags, "BLOCKED")
+			}
+			if t.StartAt != nil && *t.StartAt > nowMs {
+				tags = append(tags, "DEFERRED")
 			}
 			fmt.Fprintf(stdout, "%s%-8s [%s] %s\n", prefix, t.ReadableID, strings.Join(tags, " "), t.Title)
 		}

@@ -25,26 +25,39 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	opts := defaultCLIOptions()
+	if hasJSONFlag(args) {
+		opts.jsonHint = true
+	}
 	rootFS := flag.NewFlagSet("convene", flag.ContinueOnError)
-	rootFS.SetOutput(stderr)
+	if opts.jsonHint {
+		rootFS.SetOutput(io.Discard)
+		rootFS.Usage = func() {}
+	} else {
+		rootFS.SetOutput(stderr)
+	}
 	registerGlobalFlags(rootFS, &opts)
 	var showVersion bool
 	rootFS.BoolVar(&showVersion, "version", false, "Print convene version")
 
 	if err := rootFS.Parse(args); err != nil {
+		if opts.jsonHint {
+			return writeFlagError(err.Error(), &opts, stderr)
+		}
 		return 2
 	}
 	if showVersion {
 		fmt.Fprintln(stdout, version)
 		return 0
 	}
-	rest := rootFS.Args()
-	if len(rest) == 0 {
-		printRootUsage(stderr)
+	if !validateOutputFlag(&opts, stderr) {
 		return 2
 	}
-
-	if !validateOutputFlag(&opts, stderr) {
+	rest := rootFS.Args()
+	if len(rest) == 0 {
+		if isJSONErrorMode(&opts) {
+			return writeUsageError("command is required", &opts, stderr)
+		}
+		printRootUsage(stderr)
 		return 2
 	}
 
@@ -80,6 +93,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "ref":
 		return runRef(ctx, &opts, subArgs, stdout, stderr)
 	default:
+		if isJSONErrorMode(&opts) {
+			return writeUsageError(fmt.Sprintf("unknown command %q", cmd), &opts, stderr)
+		}
 		fmt.Fprintf(stderr, "error: unknown command %q\n", cmd)
 		printRootUsage(stderr)
 		return 2
@@ -176,8 +192,7 @@ func runInit(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 
 func runDB(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] != "backup" {
-		fmt.Fprintln(stderr, "usage: convene db backup --out <dest> [--db <path>]")
-		return 2
+		return writeUsageError("usage: convene db backup --out <dest> [--db <path>]", opts, stderr)
 	}
 
 	fs := newSubFlagSet("db backup", opts, stderr)
@@ -187,8 +202,7 @@ func runDB(ctx context.Context, opts *cliOptions, args []string, stdout, stderr 
 		return code
 	}
 	if strings.TrimSpace(outPath) == "" {
-		fmt.Fprintln(stderr, "error: --out is required")
-		return 2
+		return writeUsageError("--out is required", opts, stderr)
 	}
 
 	dbPath, err := resolveDBPath(opts.db, opts.cwd)
@@ -281,8 +295,7 @@ func runActors(ctx context.Context, opts *cliOptions, args []string, stdout, std
 
 func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene project <create|list|get|update|delete> [flags]")
-		return 2
+		return writeUsageError("usage: convene project <create|list|get|update|delete> [flags]", opts, stderr)
 	}
 	sub := args[0]
 	subArgs := args[1:]
@@ -298,8 +311,7 @@ func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, st
 			return code
 		}
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(name) == "" {
-			fmt.Fprintln(stderr, "error: --key and --name are required")
-			return 2
+			return writeUsageError("--key and --name are required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -363,8 +375,7 @@ func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, st
 			id = pos[0]
 		}
 		if strings.TrimSpace(id) == "" {
-			fmt.Fprintln(stderr, "error: project ID or key is required")
-			return 2
+			return writeUsageError("project ID or key is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -400,8 +411,7 @@ func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, st
 			id = pos[0]
 		}
 		if strings.TrimSpace(id) == "" {
-			fmt.Fprintln(stderr, "error: project ID or key is required")
-			return 2
+			return writeUsageError("project ID or key is required", opts, stderr)
 		}
 		in := service.UpdateProjectInput{}
 		if name.set {
@@ -442,8 +452,7 @@ func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, st
 			id = pos[0]
 		}
 		if strings.TrimSpace(id) == "" {
-			fmt.Fprintln(stderr, "error: project ID or key is required")
-			return 2
+			return writeUsageError("project ID or key is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -465,15 +474,13 @@ func runProject(ctx context.Context, opts *cliOptions, args []string, stdout, st
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "error: unknown project subcommand %q\n", sub)
-		return 2
+		return writeUsageError(fmt.Sprintf("unknown project subcommand %q", sub), opts, stderr)
 	}
 }
 
 func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene label <create|list|update|delete> [flags]")
-		return 2
+		return writeUsageError("usage: convene label <create|list|update|delete> [flags]", opts, stderr)
 	}
 	sub := args[0]
 	subArgs := args[1:]
@@ -493,8 +500,7 @@ func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			name = pos[0]
 		}
 		if strings.TrimSpace(name) == "" {
-			fmt.Fprintln(stderr, "error: label --name is required")
-			return 2
+			return writeUsageError("label --name is required", opts, stderr)
 		}
 		var colorPtr *string
 		if color.set {
@@ -570,8 +576,7 @@ func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			id = pos[0]
 		}
 		if strings.TrimSpace(id) == "" {
-			fmt.Fprintln(stderr, "error: label ID or name is required")
-			return 2
+			return writeUsageError("label ID or name is required", opts, stderr)
 		}
 
 		var in service.UpdateLabelInput
@@ -585,8 +590,7 @@ func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			in.Color = service.PatchField[string]{Set: true, Value: &v}
 		}
 		if in.Name == nil && !in.Color.Set {
-			fmt.Fprintln(stderr, "error: --name, --color, or --clear-color is required")
-			return 2
+			return writeUsageError("--name, --color, or --clear-color is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -617,8 +621,7 @@ func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			id = pos[0]
 		}
 		if strings.TrimSpace(id) == "" {
-			fmt.Fprintln(stderr, "error: label ID or name is required")
-			return 2
+			return writeUsageError("label ID or name is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -640,8 +643,7 @@ func runLabel(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "error: unknown label subcommand %q\n", sub)
-		return 2
+		return writeUsageError(fmt.Sprintf("unknown label subcommand %q", sub), opts, stderr)
 	}
 }
 
@@ -693,8 +695,7 @@ func firstNonGlobalTaskArg(args []string) string {
 
 func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene task <ref|create|list|query|get|patch|edit|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
-		return 2
+		return writeUsageError("usage: convene task <ref|create|list|query|get|patch|edit|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]", opts, stderr)
 	}
 	if args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(stdout, "usage: convene task <ref|create|list|query|get|patch|edit|complete|reopen|assign|unassign|move|delete|restore|bulk-complete|comment|comment-edit|comment-delete|events|wait|label-add|label-rm|dep-add|dep-rm> [flags]")
@@ -717,12 +718,10 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 				sub = "get"
 				subArgs = args
 			} else {
-				fmt.Fprintf(stderr, "error: unknown task subcommand %q\n", sub)
-				return 2
+				return writeUsageError(fmt.Sprintf("unknown task subcommand %q", sub), opts, stderr)
 			}
 		} else {
-			fmt.Fprintf(stderr, "error: unknown task subcommand %q\n", sub)
-			return 2
+			return writeUsageError(fmt.Sprintf("unknown task subcommand %q", sub), opts, stderr)
 		}
 	}
 
@@ -759,8 +758,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if strings.TrimSpace(project) == "" || strings.TrimSpace(title) == "" {
-			fmt.Fprintln(stderr, "error: --project and --title are required")
-			return 2
+			return writeUsageError("--project and --title are required", opts, stderr)
 		}
 
 		in := service.CreateTaskInput{
@@ -865,7 +863,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		fs.Var(&blocked, "blocked", "Filter by blocked state (true|false)")
 		fs.Var(&deferred, "deferred", "Filter by deferred state (true|false)")
 		fs.Var(&ready, "ready", "Filter by ready state (true|false)")
-		fs.StringVar(&query, "q", "", "FTS5 search query")
+		fs.StringVar(&query, "q", "", "Search query (text or TASK-n)")
 		fs.StringVar(&query, "query", "", "Alias for --q")
 		fs.StringVar(&sortExpr, "sort", "", "Sort expression (e.g. position:asc, number:asc)")
 		fs.StringVar(&order, "order", "", "Sort direction (asc|desc)")
@@ -953,8 +951,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1010,8 +1007,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		var in service.PatchTaskInput
@@ -1069,8 +1065,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			changed = true
 		}
 		if !changed {
-			fmt.Fprintln(stderr, "error: at least one field to patch must be provided")
-			return 2
+			return writeUsageError("at least one field to patch must be provided", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1103,8 +1098,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1138,8 +1132,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1178,15 +1171,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if assignee == "" && len(pos) > 1 {
 			assignee = pos[1]
 		}
 		if !me && strings.TrimSpace(assignee) == "" {
-			fmt.Fprintln(stderr, "error: --assignee <actor-id> or --me is required")
-			return 2
+			return writeUsageError("--assignee <actor-id> or --me is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1222,8 +1213,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1266,8 +1256,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		in := service.MoveTaskInput{}
 		if status.set {
@@ -1313,8 +1302,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1347,8 +1335,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1382,8 +1369,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		}
 		itemSpecs = append(itemSpecs, pos...)
 		if len(itemSpecs) == 0 {
-			fmt.Fprintln(stderr, "error: at least one task ref[:version] is required")
-			return 2
+			return writeUsageError("at least one task ref[:version] is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1396,11 +1382,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		for _, spec := range itemSpecs {
 			ref, verStr := parseBulkCompleteSpec(spec)
 			if strings.TrimSpace(verStr) == "" {
-				t, getErr := app.svc.GetTask(ctx, ref)
-				if getErr != nil {
-					return writeError(getErr, opts, stderr)
+				if t, getErr := app.svc.GetTask(ctx, ref); getErr == nil {
+					verStr = fmt.Sprintf("v%d", t.Version)
+				} else {
+					// Pass a syntactically valid version so BulkCompleteTasks attempts CompleteTask
+					// and records the not_found/validation item error cleanly in res.Results.
+					verStr = "v1"
 				}
-				verStr = fmt.Sprintf("v%d", t.Version)
 			}
 			items = append(items, service.BulkCompleteItem{
 				Ref:     ref,
@@ -1412,8 +1400,23 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		if err != nil {
 			return writeError(err, opts, stderr)
 		}
+
+		hasFailure := false
+		for _, r := range res.Results {
+			if !r.OK {
+				hasFailure = true
+				break
+			}
+		}
+
 		if opts.output == "json" {
-			return writeJSONValue(res, stdout)
+			if code := writeJSONValue(res, stdout); code != 0 {
+				return code
+			}
+			if hasFailure {
+				return 1
+			}
+			return 0
 		}
 		for _, r := range res.Results {
 			if r.OK && r.Task != nil {
@@ -1421,6 +1424,9 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			} else if r.Error != nil {
 				fmt.Fprintf(stdout, "[%d] error (%d %s): %s\n", r.Index, r.Status, r.Error.Code, r.Error.Detail)
 			}
+		}
+		if hasFailure {
+			return 1
 		}
 		return 0
 
@@ -1439,15 +1445,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if body == "" && len(pos) > 1 {
 			body = pos[1]
 		}
 		if strings.TrimSpace(body) == "" {
-			fmt.Fprintln(stderr, "error: --body is required")
-			return 2
+			return writeUsageError("--body is required", opts, stderr)
 		}
 		var parentPtr *int64
 		if parentEventID.set {
@@ -1493,22 +1497,18 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if !eventID.set && len(pos) > 1 {
 			if err := eventID.Set(pos[1]); err != nil {
-				fmt.Fprintf(stderr, "error: invalid event ID %q\n", pos[1])
-				return 2
+				return writeUsageError(fmt.Sprintf("invalid event ID %q", pos[1]), opts, stderr)
 			}
 		}
 		if !eventID.set || eventID.val <= 0 {
-			fmt.Fprintln(stderr, "error: comment event ID is required")
-			return 2
+			return writeUsageError("comment event ID is required", opts, stderr)
 		}
 		if strings.TrimSpace(body) == "" {
-			fmt.Fprintln(stderr, "error: --body is required")
-			return 2
+			return writeUsageError("--body is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1536,18 +1536,15 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if !eventID.set && len(pos) > 1 {
 			if err := eventID.Set(pos[1]); err != nil {
-				fmt.Fprintf(stderr, "error: invalid event ID %q\n", pos[1])
-				return 2
+				return writeUsageError(fmt.Sprintf("invalid event ID %q", pos[1]), opts, stderr)
 			}
 		}
 		if !eventID.set || eventID.val <= 0 {
-			fmt.Fprintln(stderr, "error: comment event ID is required")
-			return 2
+			return writeUsageError("comment event ID is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1583,8 +1580,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1623,8 +1619,7 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		var tPtr *int64
 		if timeoutMS.set {
@@ -1674,15 +1669,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if len(pos) > 1 {
 			labels = append(labels, pos[1:]...)
 		}
 		if len(labels) == 0 {
-			fmt.Fprintln(stderr, "error: at least one label is required")
-			return 2
+			return writeUsageError("at least one label is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1729,15 +1722,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if label == "" && len(pos) > 1 {
 			label = pos[1]
 		}
 		if strings.TrimSpace(label) == "" {
-			fmt.Fprintln(stderr, "error: label name is required")
-			return 2
+			return writeUsageError("label name is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1771,15 +1762,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if dependsOn == "" && len(pos) > 1 {
 			dependsOn = pos[1]
 		}
 		if strings.TrimSpace(dependsOn) == "" {
-			fmt.Fprintln(stderr, "error: dependency task reference is required")
-			return 2
+			return writeUsageError("dependency task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1813,15 +1802,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 			return code
 		}
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "error: task reference is required")
-			return 2
+			return writeUsageError("task reference is required", opts, stderr)
 		}
 		if dependsOn == "" && len(pos) > 1 {
 			dependsOn = pos[1]
 		}
 		if strings.TrimSpace(dependsOn) == "" {
-			fmt.Fprintln(stderr, "error: dependency task reference is required")
-			return 2
+			return writeUsageError("dependency task reference is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1843,15 +1830,13 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "error: unknown task subcommand %q\n", sub)
-		return 2
+		return writeUsageError(fmt.Sprintf("unknown task subcommand %q", sub), opts, stderr)
 	}
 }
 
 func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: convene ref <upsert|lookup|list|delete> [flags]")
-		return 2
+		return writeUsageError("usage: convene ref <upsert|lookup|list|delete> [flags]", opts, stderr)
 	}
 	sub := args[0]
 	subArgs := args[1:]
@@ -1877,8 +1862,7 @@ func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr
 			return code
 		}
 		if strings.TrimSpace(entityID) == "" || strings.TrimSpace(provider) == "" || strings.TrimSpace(externalID) == "" {
-			fmt.Fprintln(stderr, "error: --entity-id, --provider, and --external-id are required")
-			return 2
+			return writeUsageError("--entity-id, --provider, and --external-id are required", opts, stderr)
 		}
 
 		in := service.UpsertExternalRefInput{
@@ -1924,8 +1908,7 @@ func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr
 			return code
 		}
 		if strings.TrimSpace(provider) == "" || strings.TrimSpace(externalID) == "" {
-			fmt.Fprintln(stderr, "error: --provider and --external-id are required")
-			return 2
+			return writeUsageError("--provider and --external-id are required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -1960,8 +1943,7 @@ func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr
 			entityID = pos[0]
 		}
 		if strings.TrimSpace(entityID) == "" {
-			fmt.Fprintln(stderr, "error: --entity-id is required")
-			return 2
+			return writeUsageError("--entity-id is required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -2003,8 +1985,7 @@ func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr
 			return code
 		}
 		if strings.TrimSpace(entityID) == "" || strings.TrimSpace(provider) == "" || strings.TrimSpace(externalID) == "" {
-			fmt.Fprintln(stderr, "error: --entity-id, --provider, and --external-id are required")
-			return 2
+			return writeUsageError("--entity-id, --provider, and --external-id are required", opts, stderr)
 		}
 
 		app, err := openApp(ctx, opts)
@@ -2031,8 +2012,7 @@ func runRef(ctx context.Context, opts *cliOptions, args []string, stdout, stderr
 		return 0
 
 	default:
-		fmt.Fprintf(stderr, "error: unknown ref subcommand %q\n", sub)
-		return 2
+		return writeUsageError(fmt.Sprintf("unknown ref subcommand %q", sub), opts, stderr)
 	}
 }
 

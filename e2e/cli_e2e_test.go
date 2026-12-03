@@ -506,3 +506,92 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("ref delete output = %q", out)
 	}
 }
+
+func TestCLI_CrossProcessWaitAndAuditRegressions(t *testing.T) {
+	workDir := t.TempDir()
+	human := &cliRunner{
+		t:              t,
+		cwd:            workDir,
+		gitAuthorEmail: "ada@example.com",
+		gitAuthorName:  "Ada Lovelace",
+	}
+	claude := &cliRunner{
+		t:              t,
+		cwd:            workDir,
+		gitAuthorEmail: "claude@agent.local",
+		gitAuthorName:  "Claude",
+	}
+
+	human.mustOK("init", "--project", "XP", "--name", "Cross Proc")
+
+	var t1 Task
+	human.mustJSON(&t1, "task", "create", "--project", "XP", "--title", "Wait target")
+
+	// Cross-process /wait: process A waits on TASK-1 after last_event_id with 5s timeout,
+	// process B posts a comment 200ms later; process A must wake up and exit 0 well before 5s.
+	type waitProcRes struct {
+		code   int
+		stdout string
+		stderr string
+		dur    time.Duration
+	}
+	waitCh := make(chan waitProcRes, 1)
+	go func() {
+		start := time.Now()
+		code, out, errStr := human.run("--json", "task", "wait", "TASK-1", "--after", strconv.FormatInt(t1.LastEventID, 10), "--timeout-ms", "5000")
+		waitCh <- waitProcRes{code: code, stdout: out, stderr: errStr, dur: time.Since(start)}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	claude.mustJSON(nil, "task", "comment", "TASK-1", "--body", "cross-proc")
+
+	select {
+	case wres := <-waitCh:
+		if wres.code != 0 {
+			t.Fatalf("cross-proc wait exited %d (want 0)\nstdout:\n%s\nstderr:\n%s", wres.code, wres.stdout, wres.stderr)
+		}
+		if wres.dur >= 3*time.Second {
+			t.Fatalf("cross-proc wait took %v, expected wakeup well before 5s timeout", wres.dur)
+		}
+		var wr WaitResult
+		if err := json.Unmarshal([]byte(wres.stdout), &wr); err != nil {
+			t.Fatalf("wait stdout not valid JSON: %v\n%s", err, wres.stdout)
+		}
+		if wr.Reason != "event" || len(wr.Events) == 0 || !strings.Contains(wr.Events[0].Payload, "cross-proc") {
+			t.Fatalf("unexpected cross-proc wait result: %+v", wr)
+		}
+	case <-time.After(4500 * time.Millisecond):
+		t.Fatal("timed out waiting for cross-process CLI wait wakeup")
+	}
+
+	// Verify real binary --json flag/usage error, --blocked 0/bogus, bulk-complete exit 1, --q TASK-1.
+	code, _, errStr := human.run("task", "list", "--bogus", "--json")
+	if code != 2 {
+		t.Fatalf("unknown flag code=%d, want 2", code)
+	}
+	var errJSON map[string]string
+	if err := json.Unmarshal([]byte(errStr), &errJSON); err != nil || errJSON["code"] != "flag_error" {
+		t.Fatalf("unknown flag --json stderr=%q, want valid JSON flag_error", errStr)
+	}
+
+	code, _, errStr = human.run("task", "list", "--blocked", "bogus", "--json")
+	if code != 2 || !json.Valid([]byte(errStr)) {
+		t.Fatalf("--blocked bogus code=%d stderr=%q, want code=2 valid JSON", code, errStr)
+	}
+
+	var qres TaskQueryResult
+	human.mustJSON(&qres, "task", "list", "--project", "XP", "--blocked", "0")
+	if len(qres.Tasks) != 1 || qres.Tasks[0].ReadableID != "TASK-1" {
+		t.Fatalf("--blocked 0 got %+v, want [TASK-1]", qres.Tasks)
+	}
+
+	human.mustJSON(&qres, "task", "list", "--project", "XP", "--q", "TASK-1")
+	if len(qres.Tasks) != 1 || qres.Tasks[0].ReadableID != "TASK-1" {
+		t.Fatalf("--q TASK-1 got %+v, want [TASK-1]", qres.Tasks)
+	}
+
+	code, out, _ := human.run("task", "bulk-complete", "TASK-1", "TASK-999")
+	if code != 1 || !strings.Contains(out, "ok TASK-1 -> done") || !strings.Contains(out, "error (404 not_found)") {
+		t.Fatalf("bulk-complete partial failure code=%d out=%q", code, out)
+	}
+}
