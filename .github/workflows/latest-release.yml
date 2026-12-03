@@ -1,0 +1,91 @@
+name: Latest Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: latest-release
+  cancel-in-progress: true
+
+jobs:
+  release-latest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build embedded Web UI
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun run build:embed
+          touch ../internal/webui/dist/.gitkeep
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Build latest binaries
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHORT="${SHORT_SHA:0:7}"
+          mkdir -p dist
+          for target in "linux amd64" "darwin arm64"; do
+            set -- $target
+            GOOS="$1"
+            GOARCH="$2"
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+            echo "Building ${GOOS}/${GOARCH} (latest-${SHORT})..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w -X main.version=latest-${SHORT}" \
+              -o "${STAGE}/convene" ./cmd/convene
+            cp README.md "${STAGE}/"
+            cp -R skills "${STAGE}/"
+            tar -C "$STAGE" -czf "dist/convene_latest_${GOOS}_${GOARCH}.tar.gz" convene README.md skills
+            rm -rf "$STAGE"
+          done
+          (cd dist && sha256sum convene_latest_*.tar.gz > checksums.txt)
+          ls -lh dist/
+
+      - name: Update rolling latest tag and release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          SHORT="${SHA:0:7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "$SHA"
+          git push -f origin refs/tags/latest
+
+          NOTES="Rolling build from \`main\` commit \`${SHORT}\`."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest \
+              --title "Convene Latest (${SHORT})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+            gh release upload latest dist/convene_latest_*.tar.gz dist/checksums.txt --clobber
+          else
+            gh release create latest \
+              --title "Convene Latest (${SHORT})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false \
+              dist/convene_latest_*.tar.gz \
+              dist/checksums.txt
+          fi
