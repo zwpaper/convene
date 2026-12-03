@@ -44,25 +44,26 @@ Neither projects nor labels use `If-Match` / OCC or `Idempotency-Key`.
 ```bash
 # Create
 curl -sS -X POST "$CONVENE_URL/api/v1/projects" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"key":"CONV","name":"Convene","description":"dogfood"}'
 
 # List (optionally including archived)
 curl -sS -X POST "$CONVENE_URL/api/v1/projects/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"include_archived":false}'
 
 # Get by key or UUID
-curl -sS "$CONVENE_URL/api/v1/projects/CONV" -H "X-Actor-Profile: $CONVENE_ACTOR"
+curl -sS "$CONVENE_URL/api/v1/projects/CONV" \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 
 # Update / archive
 curl -sS -X PATCH "$CONVENE_URL/api/v1/projects/CONV" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"name":"Convene v1.2","archived":false}'
 
 # Delete (cascades to the project's tasks)
 curl -sS -X DELETE "$CONVENE_URL/api/v1/projects/CONV" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```
 
 ## Labels
@@ -83,18 +84,18 @@ curl -sS -X DELETE "$CONVENE_URL/api/v1/projects/CONV" \
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/labels" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"name":"urgent","color":"#ff0000"}'
 
 curl -sS -X POST "$CONVENE_URL/api/v1/labels/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' -d '{}'
 
 # Rename / recolor (by UUID or name)
 curl -sS -X PATCH "$CONVENE_URL/api/v1/labels/urgent" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"name":"p1-urgent","color":null}'
 
 # Delete
 curl -sS -X DELETE "$CONVENE_URL/api/v1/labels/urgent" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```

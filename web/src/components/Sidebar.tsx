@@ -1,10 +1,8 @@
 import { useState } from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
-import { useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
   ArchiveRestore,
-  Bot,
   CheckCircle2,
   Clock,
   Command,
@@ -20,11 +18,6 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import {
-  getStoredActorProfile,
-  setStoredActorProfile,
-  validateActorProfile,
-} from '@/lib/api';
 import {
   useDeleteLabel,
   useDeleteProject,
@@ -45,11 +38,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from './ui/dropdown-menu';
-import { Input } from './ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { ScrollArea } from './ui/scroll-area';
 import { Separator } from './ui/separator';
-import { toast } from './ui/toast';
 import {
   Tooltip,
   TooltipContent,
@@ -83,7 +73,6 @@ export function Sidebar({
   activeLabelFilter,
   onToggleLabelFilter,
 }: SidebarProps) {
-  const qc = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   const [showArchived, setShowArchived] = useState(false);
@@ -91,11 +80,6 @@ export function Sidebar({
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [labelDialogOpen, setLabelDialogOpen] = useState(false);
   const [editingLabel, setEditingLabel] = useState<Label | null>(null);
-
-  const [profileOpen, setProfileOpen] = useState(false);
-  const [profileDraft, setProfileDraft] = useState(() =>
-    getStoredActorProfile()
-  );
 
   const { data: health, isError: healthError } = useHealthz();
   const { data: me } = useMe();
@@ -107,24 +91,6 @@ export function Sidebar({
   const deleteLabel = useDeleteLabel();
 
   const isHealthy = health?.status === 'ok' && !healthError;
-  const activeProfile = getStoredActorProfile();
-  const isAgentMode = me?.principal.kind === 'agent' || Boolean(activeProfile);
-
-  const applyProfile = (val: string) => {
-    const trimmed = val.trim();
-    const err = validateActorProfile(trimmed);
-    if (err) {
-      toast.error('Invalid identity', { description: err });
-      return;
-    }
-    setStoredActorProfile(trimmed);
-    setProfileDraft(trimmed);
-    setProfileOpen(false);
-    qc.invalidateQueries();
-    toast.success(
-      trimmed ? `Acting as "${trimmed}"` : 'Switched to Human identity'
-    );
-  };
 
   if (collapsed) {
     return null;
@@ -462,110 +428,33 @@ export function Sidebar({
 
       <Separator />
 
-      {/* Footer: Identity Card + Profile Switcher + Theme Toggle */}
+      {/* Footer: Identity Card + Theme Toggle */}
       <div className="flex items-center justify-between gap-2 p-2.5">
-        <Popover open={profileOpen} onOpenChange={setProfileOpen}>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07] cursor-pointer"
-              title="Switch Actor Identity (X-Actor-Profile)"
-            >
-              {me?.actor.avatar_url ? (
-                <img
-                  src={me.actor.avatar_url}
-                  alt={me.actor.display_name}
-                  className="h-7 w-7 rounded-full object-cover shrink-0"
-                />
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left">
+          {me?.actor.avatar_url ? (
+            <img
+              src={me.actor.avatar_url}
+              alt={me.actor.display_name}
+              className="h-7 w-7 rounded-full object-cover shrink-0"
+            />
+          ) : (
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-black/8 text-[11px] font-semibold text-[var(--text-primary)] dark:bg-white/12">
+              {me ? (
+                getInitials(me.actor.display_name || me.actor.handle)
               ) : (
-                <div
-                  className={cn(
-                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold',
-                    isAgentMode
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'bg-black/8 dark:bg-white/12 text-[var(--text-primary)]'
-                  )}
-                >
-                  {isAgentMode ? (
-                    <Bot className="h-3.5 w-3.5" />
-                  ) : me ? (
-                    getInitials(me.actor.display_name || me.actor.handle)
-                  ) : (
-                    <User className="h-3.5 w-3.5" />
-                  )}
-                </div>
+                <User className="h-3.5 w-3.5" />
               )}
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1">
-                  <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
-                    {me?.actor.display_name || 'Not signed in'}
-                  </span>
-                  {isAgentMode && (
-                    <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 text-[9px] font-semibold uppercase text-[var(--accent)]">
-                      Agent
-                    </span>
-                  )}
-                </div>
-                <div className="truncate text-[11px] text-[var(--text-tertiary)]">
-                  {me ? `@${me.actor.handle}` : 'Disconnected'}
-                </div>
-              </div>
-            </button>
-          </PopoverTrigger>
-          <PopoverContent align="start" side="top" className="w-72">
-            <div className="flex flex-col gap-2.5">
-              <div>
-                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  Actor Identity Switcher
-                </div>
-                <p className="text-[11px] text-[var(--text-secondary)]">
-                  Sets the <code className="font-mono-id">X-Actor-Profile</code>{' '}
-                  header so you can act directly as an agent identity or return
-                  to your default Human identity.
-                </p>
-              </div>
-              <div className="flex gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={!activeProfile ? 'default' : 'outline'}
-                  className="flex-1"
-                  onClick={() => applyProfile('')}
-                >
-                  <User className="h-3 w-3" />
-                  Human
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={activeProfile === 'claude' ? 'default' : 'outline'}
-                  className="flex-1"
-                  onClick={() => applyProfile('claude')}
-                >
-                  <Bot className="h-3 w-3" />
-                  claude
-                </Button>
-              </div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  applyProfile(profileDraft);
-                }}
-                className="flex gap-1.5"
-              >
-                <Input
-                  placeholder="Custom actor (e.g. codex)"
-                  value={profileDraft}
-                  onChange={(e) => setProfileDraft(e.target.value)}
-                  className="h-7 text-[12px]"
-                />
-                <Button type="submit" size="sm">
-                  Apply
-                </Button>
-              </form>
             </div>
-          </PopoverContent>
-        </Popover>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+              {me?.actor.display_name || 'Not signed in'}
+            </div>
+            <div className="truncate text-[11px] text-[var(--text-tertiary)]">
+              {me ? `@${me.actor.handle}` : 'Disconnected'}
+            </div>
+          </div>
+        </div>
 
         <Tooltip>
           <TooltipTrigger asChild>

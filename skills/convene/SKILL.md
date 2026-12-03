@@ -20,18 +20,22 @@ machine, **directly with the `convene` CLI**. Load the focused spec you need fro
    - **Same machine** — use the `convene` CLI against the local database; no server or URL is
      needed, and `--json` gives machine-readable output (e.g. `convene task list --project CONV`).
 
-2. **Act as yourself.** Identity is local-first 1D: `X-Actor-Profile` directly specifies the
-   1D agent identity (overriding `X-Actor` and the server's default local actor). Set
-   `X-Actor-Profile` (e.g. `export CONVENE_ACTOR="planner"`) to act directly as `planner`
-   (`kind: "agent"`, `handle: "planner"`). Without `X-Actor-Profile`, `X-Actor` (defaulting to the
-   server's local actor) resolves as the 1D human identity.
+2. **Act as yourself.** Identity is local-first 1D user identity (`kind: "human"`,
+   `source: "local"`, `profile: null`):
+   - **Over HTTP:** pass optional `X-Actor-Email` (fallback `X-Actor`) and `X-Actor-Name` headers
+     (e.g. `export CONVENE_ACTOR_EMAIL="planner@agent.local"` and
+     `export CONVENE_ACTOR_NAME="Planner"`). If omitted, the server falls back to `GIT_AUTHOR_*` /
+     `GIT_COMMITTER_*` env vars, then the OS user.
+   - **Direct CLI:** set `GIT_AUTHOR_EMAIL` / `GIT_AUTHOR_NAME` (or `GIT_COMMITTER_EMAIL` /
+     `GIT_COMMITTER_NAME`), falling back to the OS user.
 
 3. **Confirm identity before writing.** `GET /api/v1/me` (or `convene me`) returns
-   `{actor, principal}`. Check that `actor.handle` matches the identity you expect; if it shows
-   the default OS user instead of your agent name, your `X-Actor-Profile` header is missing.
+   `{actor, principal}`. Check that `actor.handle` / `actor.display_name` match the identity you
+   expect.
 
    ```bash
-   curl -sS "$CONVENE_URL/api/v1/me" -H "X-Actor-Profile: $CONVENE_ACTOR"
+   curl -sS "$CONVENE_URL/api/v1/me" \
+     -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
    ```
 
 4. **Send JSON bodies with `Content-Type: application/json`** on every POST/PATCH, and
@@ -39,7 +43,9 @@ machine, **directly with the `convene` CLI**. Load the focused spec you need fro
 
 ## Recipes
 
-All recipes assume `$CONVENE_URL`/`$CONVENE_ACTOR` are set; `X-Actor-Profile` is repeated on every call.
+All recipes assume `$CONVENE_URL`, `$CONVENE_ACTOR_EMAIL`, and `$CONVENE_ACTOR_NAME` are set;
+`X-Actor-Email` and `X-Actor-Name` are repeated on every call (or omit both to use the server's
+default Git/OS user).
 
 ### Discover tasks
 
@@ -55,7 +61,7 @@ for the `due: today|week|month|overdue` windows (storage stays UTC epoch-ms).
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"project_id":"CONV","statuses":["todo","in_progress"],"assignee_me":true,"ready":true,"tz":"Europe/Berlin","include":["subtasks"],"sort":"priority:desc","limit":50}'
 ```
 
@@ -71,7 +77,7 @@ duplicate. The response is `201` with an `ETag: "v1"` header.
 
 ```bash
 curl -sS -D - -X POST "$CONVENE_URL/api/v1/tasks" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: create-task-001' \
   -d '{"project_id":"CONV","title":"Ship the HTTP docs","priority":1}'
 ```
@@ -86,7 +92,8 @@ Capture the `ETag` — you need it for the next mutation — and the `last_event
 `after` cursor for `/wait` and `/events/query` with no extra round-trip.
 
 ```bash
-curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" -H "X-Actor-Profile: $CONVENE_ACTOR"
+curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 # ETag: "v3"  (body also carries "last_event_id": 42)
 ```
 
@@ -101,26 +108,26 @@ mutation returns the updated task plus a **new** `ETag`.
 ```bash
 # PATCH — change fields (parent_task_id, title, description, status, priority, assignee_id, due_at, start_at, position)
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v3"' -d '{"status":"in_progress"}'
 
 # Complete / reopen
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/complete" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v4"' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v4"' -d '{}'
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/reopen" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
-  -H 'If-Match: "v5"' -d '{"status":"todo"}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
+  -d '{"status":"todo"}' -H 'If-Match: "v5"'
 
 # Assign / unassign
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/assign" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v6"' -d '{"me":true}'
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/unassign" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v7"' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v7"' -d '{}'
 
 # Move — reorder and/or change status; anchor relative to a sibling
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/move" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v8"' -d '{"status":"todo","after":"TASK-2"}'
 ```
 
@@ -132,7 +139,7 @@ comment.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: comment-001' \
   -d '{"body":"Started work; blocked on review."}'
 ```
@@ -143,10 +150,10 @@ Editing stamps `edited_at`; deleting soft-deletes the event, redacts its body, a
 
 ```bash
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"body":"Updated note."}'
 curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```
 
 ### Read the timeline
@@ -157,7 +164,7 @@ filter by `category` (`comment`/`activity`/`system`) and cap with `limit` (defau
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/events/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"after":0,"limit":50}'
 ```
 
@@ -168,7 +175,7 @@ expires. Use it to react to comments, edits, or `task.unblocked` without hammeri
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"after":42,"timeout_ms":30000}'
 ```
 

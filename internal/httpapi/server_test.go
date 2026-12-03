@@ -45,8 +45,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	brk := broker.New()
 	svc := service.New(st, brk)
 	api := httpapi.NewServer(st, svc, identity.Config{
-		DefaultActor:       "local-default",
-		DefaultDisplayName: "Local Default",
+		DefaultEmail: "local-default@example.com",
+		DefaultName:  "Local Default",
 	})
 	ts := httptest.NewServer(api)
 
@@ -67,10 +67,9 @@ func newTestEnv(t *testing.T) *testEnv {
 }
 
 type actorHeaders struct {
-	Login   string
-	Name    string
-	Profile string
-	Avatar  string
+	Email  string
+	Name   string
+	Avatar string
 }
 
 func (e *testEnv) do(method, path string, actor *actorHeaders, body any, extraHeaders map[string]string) *http.Response {
@@ -99,14 +98,11 @@ func (e *testEnv) do(method, path string, actor *actorHeaders, body any, extraHe
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if actor != nil {
-		if actor.Login != "" {
-			req.Header.Set("X-Actor", actor.Login)
+		if actor.Email != "" {
+			req.Header.Set("X-Actor-Email", actor.Email)
 		}
 		if actor.Name != "" {
 			req.Header.Set("X-Actor-Name", actor.Name)
-		}
-		if actor.Profile != "" {
-			req.Header.Set("X-Actor-Profile", actor.Profile)
 		}
 	}
 	for k, v := range extraHeaders {
@@ -145,7 +141,7 @@ func TestE2EHealthzAnd1DIdentity(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Default local actor on /api/v1/me without headers -> 200 zero-friction access.
+	// Default local user on /api/v1/me without headers -> 200 zero-friction access.
 	defResp := env.do(http.MethodGet, "/api/v1/me", nil, nil, nil)
 	if defResp.StatusCode != http.StatusOK {
 		t.Fatalf("default /me status = %d, want 200", defResp.StatusCode)
@@ -156,60 +152,46 @@ func TestE2EHealthzAnd1DIdentity(t *testing.T) {
 		t.Fatalf("unexpected default actor: %+v", meDefault["actor"])
 	}
 
-	// Invalid/empty X-Actor-Profile -> 400 RFC 9457 problem+json.
-	badProf := env.do(http.MethodGet, "/api/v1/me", nil, nil, map[string]string{"X-Actor-Profile": ""})
-	if badProf.StatusCode != http.StatusBadRequest {
-		t.Fatalf("empty X-Actor-Profile /me status = %d, want 400", badProf.StatusCode)
-	}
-	if ct := badProf.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
-		t.Fatalf("Content-Type = %q, want application/problem+json", ct)
-	}
-	var prob map[string]any
-	decodeBody(t, badProf, &prob)
-	if prob["code"] != "invalid_actor_profile" || prob["request_id"] == "" {
-		t.Fatalf("unexpected problem payload: %+v", prob)
-	}
+	// Switching users via X-Actor-Email + X-Actor-Name yields distinct 1D principals and actors, NO "can" field.
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
+	coder := &actorHeaders{Email: "coder-1@example.com", Name: "Coder One"}
 
-	// Human identity + agent identity have distinct principals and actors, NO "can" field.
-	human := &actorHeaders{Login: "alice", Name: "Alice"}
-	agent := &actorHeaders{Login: "alice", Name: "Alice", Profile: "coder-1"}
-
-	var meHuman, meAgent map[string]any
-	respH := env.do(http.MethodGet, "/api/v1/me", human, nil, nil)
+	var meAlice, meCoder map[string]any
+	respH := env.do(http.MethodGet, "/api/v1/me", alice, nil, nil)
 	if respH.StatusCode != http.StatusOK {
-		t.Fatalf("human /me status = %d", respH.StatusCode)
+		t.Fatalf("alice /me status = %d", respH.StatusCode)
 	}
-	decodeBody(t, respH, &meHuman)
-	if _, hasCan := meHuman["can"]; hasCan {
+	decodeBody(t, respH, &meAlice)
+	if _, hasCan := meAlice["can"]; hasCan {
 		t.Fatalf("/me must NOT include 'can' field")
 	}
 
-	respA := env.do(http.MethodGet, "/api/v1/me", agent, nil, nil)
+	respA := env.do(http.MethodGet, "/api/v1/me", coder, nil, nil)
 	if respA.StatusCode != http.StatusOK {
-		t.Fatalf("agent /me status = %d", respA.StatusCode)
+		t.Fatalf("coder /me status = %d", respA.StatusCode)
 	}
-	decodeBody(t, respA, &meAgent)
+	decodeBody(t, respA, &meCoder)
 
-	pH := meHuman["principal"].(map[string]any)
-	aH := meHuman["actor"].(map[string]any)
-	pA := meAgent["principal"].(map[string]any)
-	aA := meAgent["actor"].(map[string]any)
+	pH := meAlice["principal"].(map[string]any)
+	aH := meAlice["actor"].(map[string]any)
+	pA := meCoder["principal"].(map[string]any)
+	aA := meCoder["actor"].(map[string]any)
 
 	if pH["id"] == pA["id"] {
-		t.Fatalf("expected distinct principal IDs for 1D human vs agent, got %v", pH["id"])
+		t.Fatalf("expected distinct principal IDs for distinct users, got %v", pH["id"])
 	}
-	if pH["kind"] != "human" || pA["kind"] != "agent" {
-		t.Fatalf("unexpected principal kinds: human=%v agent=%v", pH["kind"], pA["kind"])
+	if pH["kind"] != "human" || pA["kind"] != "human" {
+		t.Fatalf("unexpected principal kinds: alice=%v coder=%v", pH["kind"], pA["kind"])
 	}
 	if aH["id"] == aA["id"] {
 		t.Fatalf("expected distinct actor IDs")
 	}
-	if aA["profile"] != nil || aA["handle"] != "coder-1" || aA["display_name"] != "coder-1" {
-		t.Fatalf("unexpected agent actor: %+v", aA)
+	if aA["profile"] != nil || aA["handle"] != "coder-1" || aA["display_name"] != "Coder One" {
+		t.Fatalf("unexpected coder actor: %+v", aA)
 	}
 
-	// /api/v1/actors returns default, human, and agent actors.
-	respActors := env.do(http.MethodGet, "/api/v1/actors", human, nil, nil)
+	// /api/v1/actors returns default, alice, and coder-1 actors.
+	respActors := env.do(http.MethodGet, "/api/v1/actors", alice, nil, nil)
 	if respActors.StatusCode != http.StatusOK {
 		t.Fatalf("/actors status = %d", respActors.StatusCode)
 	}
@@ -224,8 +206,8 @@ func TestE2EHealthzAnd1DIdentity(t *testing.T) {
 
 func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
-	agent := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "worker"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
+	worker := &actorHeaders{Email: "worker@example.com", Name: "Worker"}
 
 	// Fetch actor IDs via /me.
 	var meAlice, meAgent struct {
@@ -234,7 +216,7 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 		} `json:"actor"`
 	}
 	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", alice, nil, nil), &meAlice)
-	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", agent, nil, nil), &meAgent)
+	decodeBody(t, env.do(http.MethodGet, "/api/v1/me", worker, nil, nil), &meAgent)
 
 	// Create project.
 	projResp := env.do(http.MethodPost, "/api/v1/projects", alice, map[string]any{
@@ -296,7 +278,7 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 	}
 
 	// Missing If-Match -> 428 Precondition Required.
-	r428 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+	r428 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", worker, map[string]any{
 		"title": "No If-Match",
 	}, nil)
 	if r428.StatusCode != http.StatusPreconditionRequired {
@@ -316,8 +298,8 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 		t.Fatalf("unexpected task after assign: %+v", task)
 	}
 
-	// Agent attempts PATCH with stale v1 -> 412 with current snapshot.
-	r412 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+	// Worker attempts PATCH with stale v1 -> 412 with current snapshot.
+	r412 := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", worker, map[string]any{
 		"status": "in_progress",
 	}, map[string]string{"If-Match": `"v1"`})
 	if r412.StatusCode != http.StatusPreconditionFailed {
@@ -329,8 +311,8 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 		t.Fatalf("expected 412 current snapshot v2, got %+v", conflictProb)
 	}
 
-	// Agent self-heals using current.version -> succeeds with v3!
-	rHeal := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", agent, map[string]any{
+	// Worker self-heals using current.version -> succeeds with v3!
+	rHeal := env.do(http.MethodPatch, "/api/v1/tasks/TASK-1", worker, map[string]any{
 		"status": "in_progress",
 	}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, conflictProb.Current.Version)})
 	if rHeal.StatusCode != http.StatusOK {
@@ -341,8 +323,8 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 		t.Fatalf("unexpected task after heal: %+v", task)
 	}
 
-	// Query assignee_me=true as agent finds TASK-1.
-	rQueryMe := env.do(http.MethodPost, "/api/v1/tasks/query", agent, map[string]any{
+	// Query assignee_me=true as worker finds TASK-1.
+	rQueryMe := env.do(http.MethodPost, "/api/v1/tasks/query", worker, map[string]any{
 		"assignee_me": true,
 	}, nil)
 	if rQueryMe.StatusCode != http.StatusOK {
@@ -355,7 +337,7 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 	}
 
 	// Complete & Reopen verify completed_at lifecycle.
-	rComp := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/complete", agent, map[string]any{}, map[string]string{
+	rComp := env.do(http.MethodPost, "/api/v1/tasks/TASK-1/complete", worker, map[string]any{}, map[string]string{
 		"If-Match": `"v3"`,
 	})
 	if rComp.StatusCode != http.StatusOK {
@@ -407,8 +389,8 @@ func TestE2EOCCSelfHealAndTaskLifecycle(t *testing.T) {
 
 func TestE2EIdempotencyKeyAndHashMismatch(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
-	bob := &actorHeaders{Login: "bob@example.com", Name: "Bob"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
+	bob := &actorHeaders{Email: "bob@example.com", Name: "Bob"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -466,7 +448,7 @@ func TestE2EIdempotencyKeyAndHashMismatch(t *testing.T) {
 
 func TestE2EDependenciesCycleBlockedAndMoveRebalance(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -609,8 +591,8 @@ func TestE2EDependenciesCycleBlockedAndMoveRebalance(t *testing.T) {
 
 func TestE2ECommentsLabelsExternalRefsAndConcurrentWait(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
-	reviewer := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "reviewer"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
+	reviewer := &actorHeaders{Email: "reviewer@example.com", Name: "Reviewer"}
 
 	var meReviewer struct {
 		Actor struct {
@@ -755,7 +737,7 @@ func TestV11HealthzUnhealthyAndAccessLogs(t *testing.T) {
 	})
 
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var me struct {
 		Actor struct {
@@ -815,7 +797,7 @@ func TestV11HealthzUnhealthyAndAccessLogs(t *testing.T) {
 
 func TestV11TaskUnblockedEventAndWaitWakeup(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -991,7 +973,7 @@ func TestV11TaskUnblockedEventAndWaitWakeup(t *testing.T) {
 
 func TestV11IdempotencyOnCommentsLabelsDepsAndNoOpSuppression(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -1115,7 +1097,7 @@ func TestV11IdempotencyOnCommentsLabelsDepsAndNoOpSuppression(t *testing.T) {
 
 func TestV11WaitZeroTimeoutPollOnceAndQueryUnknownProject404(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -1187,8 +1169,8 @@ func TestV11WaitZeroTimeoutPollOnceAndQueryUnknownProject404(t *testing.T) {
 
 func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice", Avatar: "https://example.com/a.png"}
-	coder := &actorHeaders{Login: "alice@example.com", Name: "Alice", Profile: "coder"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice", Avatar: "https://example.com/a.png"}
+	coder := &actorHeaders{Email: "coder@example.com", Name: "Coder"}
 
 	var meCoder struct {
 		Actor struct {
@@ -1230,11 +1212,11 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		"title":          "Subtask",
 		"assignee_id":    meCoder.Actor.ID,
 	}, nil), &child)
-	if child.CreatedByActor == nil || child.CreatedByActor.Handle != "coder" || child.CreatedByActor.Kind != "agent" || child.CreatedByActor.Profile != nil || child.CreatedByActor.Via != nil {
-		t.Fatalf("unexpected 1D agent CreatedByActor: %+v", child.CreatedByActor)
+	if child.CreatedByActor == nil || child.CreatedByActor.Handle != "coder" || child.CreatedByActor.Kind != "human" || child.CreatedByActor.Profile != nil || child.CreatedByActor.Via != nil {
+		t.Fatalf("unexpected 1D coder CreatedByActor: %+v", child.CreatedByActor)
 	}
-	if child.AssigneeActor == nil || child.AssigneeActor.Handle != "coder" || child.AssigneeActor.Kind != "agent" || child.AssigneeActor.Via != nil {
-		t.Fatalf("unexpected 1D agent AssigneeActor: %+v", child.AssigneeActor)
+	if child.AssigneeActor == nil || child.AssigneeActor.Handle != "coder" || child.AssigneeActor.Kind != "human" || child.AssigneeActor.Via != nil {
+		t.Fatalf("unexpected 1D coder AssigneeActor: %+v", child.AssigneeActor)
 	}
 
 	// Add dependency: parent depends on blocker; add external ref on parent.
@@ -1258,7 +1240,7 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 	if !gotParent.IsBlocked || gotParent.Dependencies[0].IsBlocked {
 		t.Fatalf("unexpected IsBlocked: parent=%v dep=%v", gotParent.IsBlocked, gotParent.Dependencies[0].IsBlocked)
 	}
-	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Handle != "coder" || gotParent.Subtasks[0].CreatedByActor.Kind != "agent" || gotParent.Subtasks[0].CreatedByActor.Via != nil {
+	if gotParent.Subtasks[0].ID != child.ID || gotParent.Subtasks[0].CreatedByActor == nil || gotParent.Subtasks[0].CreatedByActor.Handle != "coder" || gotParent.Subtasks[0].CreatedByActor.Kind != "human" || gotParent.Subtasks[0].CreatedByActor.Via != nil {
 		t.Fatalf("unexpected subtask enrichment: %+v", gotParent.Subtasks)
 	}
 
@@ -1296,14 +1278,14 @@ func TestV12ActorEnrichmentIncludesAndFTS5(t *testing.T) {
 		Events []service.EventView `json:"events"`
 	}
 	decodeBody(t, env.do(http.MethodPost, "/api/v1/tasks/"+child.ReadableID+"/events/query", alice, map[string]any{"after": 0}, nil), &evRes)
-	if len(evRes.Events) == 0 || evRes.Events[0].Actor == nil || evRes.Events[0].Actor.Handle != "coder" || evRes.Events[0].Actor.Kind != "agent" || evRes.Events[0].Actor.Via != nil {
-		t.Fatalf("expected EventView with 1D agent actor, got %+v", evRes.Events)
+	if len(evRes.Events) == 0 || evRes.Events[0].Actor == nil || evRes.Events[0].Actor.Handle != "coder" || evRes.Events[0].Actor.Kind != "human" || evRes.Events[0].Actor.Via != nil {
+		t.Fatalf("expected EventView with 1D coder actor, got %+v", evRes.Events)
 	}
 }
 
 func TestV12CompleteCRUDLifecycle(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -1454,7 +1436,7 @@ func TestV12CompleteCRUDLifecycle(t *testing.T) {
 
 func TestV12StartAtValidationReadyAndTimezoneQuery(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -1536,7 +1518,7 @@ func TestV12StartAtValidationReadyAndTimezoneQuery(t *testing.T) {
 
 func TestV12CollaborationTrioCommentsHierarchyAndBulk(t *testing.T) {
 	env := newTestEnv(t)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	var proj struct {
 		ID string `json:"id"`
@@ -1795,7 +1777,8 @@ func newTestEnvWithUI(t *testing.T, uiHandler http.Handler) *testEnv {
 	brk := broker.New()
 	svc := service.New(st, brk)
 	api := httpapi.NewServerWithUI(st, svc, identity.Config{
-		DefaultActor: "local-default",
+		DefaultEmail: "local-default@example.com",
+		DefaultName:  "Local Default",
 	}, uiHandler)
 	ts := httptest.NewServer(api)
 
@@ -1827,7 +1810,7 @@ func TestEmbeddedUIAndCSRFSameOriginGuard(t *testing.T) {
 	})
 
 	env := newTestEnvWithUI(t, uiHandler)
-	alice := &actorHeaders{Login: "alice@example.com", Name: "Alice"}
+	alice := &actorHeaders{Email: "alice@example.com", Name: "Alice"}
 
 	// 1. GET / and SPA route /projects/CORE serve the SPA index.html.
 	for _, p := range []string{"/", "/projects/CORE"} {

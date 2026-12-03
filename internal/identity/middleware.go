@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"os/user"
 	"strings"
 	"time"
@@ -18,35 +19,56 @@ const localSource = "local"
 
 // Config configures the local-first identity middleware.
 type Config struct {
-	// DefaultActor is the actor external_id used when X-Actor is omitted.
-	// If empty, defaults to the current OS username, falling back to "local".
-	DefaultActor string
-	// DefaultDisplayName is the display name used for the default actor when
-	// X-Actor and X-Actor-Name are omitted.
-	DefaultDisplayName string
+	// DefaultEmail is the user email/identifier used when X-Actor-Email and X-Actor are omitted.
+	// If empty, defaults to DefaultUserFromEnv().
+	DefaultEmail string
+	// DefaultName is the display name used for the default user when X-Actor-Email, X-Actor,
+	// and X-Actor-Name are omitted.
+	DefaultName string
 	// ErrorHandler optionally overrides error serialization.
 	ErrorHandler func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string)
 }
 
-// DefaultLocalActor returns the current OS username or "local" if unavailable.
-func DefaultLocalActor() string {
-	if u, err := user.Current(); err == nil {
-		if name := strings.TrimSpace(u.Username); name != "" {
-			return name
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
-	return "local"
+	return ""
 }
 
-// Middleware resolves local-first 1D caller identity from optional X-Actor-Profile,
-// X-Actor, and X-Actor-Name headers (falling back to cfg.DefaultActor for
-// zero-friction local browser access) and injects Caller into context.
-func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
-	defaultActor := strings.TrimSpace(cfg.DefaultActor)
-	if defaultActor == "" {
-		defaultActor = DefaultLocalActor()
+// DefaultUserFromEnv resolves the default local user's email and display name from
+// Git environment variables, falling back to the current OS user and finally "local".
+func DefaultUserFromEnv() (email, name string) {
+	var osUsername, osName string
+	if u, err := user.Current(); err == nil {
+		osUsername = strings.TrimSpace(u.Username)
+		osName = strings.TrimSpace(u.Name)
 	}
-	defaultDisplayName := strings.TrimSpace(cfg.DefaultDisplayName)
+
+	email = firstNonEmpty(
+		os.Getenv("GIT_AUTHOR_EMAIL"),
+		os.Getenv("GIT_COMMITTER_EMAIL"),
+		osUsername,
+		"local",
+	)
+	name = firstNonEmpty(
+		os.Getenv("GIT_AUTHOR_NAME"),
+		os.Getenv("GIT_COMMITTER_NAME"),
+		osName,
+		sanitizeHandle(email),
+	)
+	return email, name
+}
+
+// Middleware resolves local-first 1D caller identity from optional X-Actor-Email
+// (fallback X-Actor, fallback cfg.DefaultEmail, fallback DefaultUserFromEnv()) and
+// X-Actor-Name (fallback cfg.DefaultName, fallback DefaultUserFromEnv()) headers,
+// and injects Caller into context.
+func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
+	defaultEmail := strings.TrimSpace(cfg.DefaultEmail)
+	defaultName := strings.TrimSpace(cfg.DefaultName)
 
 	writeErr := cfg.ErrorHandler
 	if writeErr == nil {
@@ -55,28 +77,20 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			profilePtr, ok := parseActorProfile(w, r, writeErr)
-			if !ok {
-				return
-			}
-
-			var actorID, displayName, profile string
-			if profilePtr != nil {
-				profile = *profilePtr
-			} else {
-				rawActor := strings.TrimSpace(r.Header.Get("X-Actor"))
-				actorID = rawActor
-				if actorID == "" {
-					actorID = defaultActor
-				}
-
-				displayName = strings.TrimSpace(r.Header.Get("X-Actor-Name"))
-				if displayName == "" && rawActor == "" && defaultDisplayName != "" {
-					displayName = defaultDisplayName
+			rawEmail := firstNonEmpty(
+				r.Header.Get("X-Actor-Email"),
+				r.Header.Get("X-Actor"),
+			)
+			email := rawEmail
+			name := strings.TrimSpace(r.Header.Get("X-Actor-Name"))
+			if email == "" {
+				email = defaultEmail
+				if name == "" {
+					name = defaultName
 				}
 			}
 
-			caller, err := ResolveLocalCaller(r.Context(), s, actorID, displayName, profile)
+			caller, err := ResolveLocalUser(r.Context(), s, email, name)
 			if err != nil {
 				writeErr(w, r, http.StatusInternalServerError, "identity_resolution_failed", "Internal Server Error", "failed to resolve caller identity")
 				return
@@ -87,63 +101,27 @@ func Middleware(s *store.Store, cfg Config) func(http.Handler) http.Handler {
 	}
 }
 
-// ResolveLocalCaller performs the 1D principals + actors JIT upsert using
-// source="local", shared by both the direct CLI and HTTP middleware.
-// When profile is non-empty, it is used directly as the 1D agent identity
-// (kind="agent", profile=nil). Otherwise actorExternalID (defaulting to
-// DefaultLocalActor()) resolves as a human identity (kind="human", profile=nil).
-func ResolveLocalCaller(ctx context.Context, st *store.Store, actorExternalID, displayName, profile string) (Caller, error) {
-	var (
-		effectiveID     string
-		effectiveHandle string
-		effectiveName   string
-		kind            string
-	)
+// ResolveLocalUser performs the 1D principals + actors JIT upsert using
+// source="local" and kind="human". Missing email/name values fall back to
+// DefaultUserFromEnv() (when email is omitted) or sanitizeHandle(email).
+func ResolveLocalUser(ctx context.Context, st *store.Store, email, name string) (Caller, error) {
+	email = strings.TrimSpace(email)
+	name = strings.TrimSpace(name)
 
-	if profile != "" {
-		if err := ValidateProfile(profile); err != nil {
-			return Caller{}, err
+	if email == "" {
+		defEmail, defName := DefaultUserFromEnv()
+		email = defEmail
+		if name == "" {
+			name = defName
 		}
-		effectiveID = profile
-		effectiveHandle = profile
-		effectiveName = profile
-		kind = "agent"
-	} else {
-		extID := strings.TrimSpace(actorExternalID)
-		if extID == "" {
-			extID = DefaultLocalActor()
-		}
-		effectiveID = extID
-		effectiveHandle = sanitizeHandle(extID)
-		effectiveName = strings.TrimSpace(displayName)
-		if effectiveName == "" {
-			effectiveName = effectiveHandle
-		}
-		kind = "human"
 	}
 
-	return resolveOrUpsertCaller(ctx, st, kind, effectiveID, effectiveHandle, effectiveName)
-}
+	handle := sanitizeHandle(email)
+	if name == "" {
+		name = handle
+	}
 
-func parseActorProfile(
-	w http.ResponseWriter,
-	r *http.Request,
-	writeErr func(w http.ResponseWriter, r *http.Request, status int, code, title, detail string),
-) (*string, bool) {
-	profileVals := r.Header.Values("X-Actor-Profile")
-	if len(profileVals) > 1 {
-		writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", "multiple X-Actor-Profile headers are not allowed")
-		return nil, false
-	}
-	if len(profileVals) == 1 {
-		if err := ValidateProfile(profileVals[0]); err != nil {
-			writeErr(w, r, http.StatusBadRequest, "invalid_actor_profile", "Bad Request", err.Error())
-			return nil, false
-		}
-		prof := profileVals[0]
-		return &prof, true
-	}
-	return nil, true
+	return resolveOrUpsertCaller(ctx, st, "human", email, handle, name)
 }
 
 func sanitizeHandle(externalID string) string {

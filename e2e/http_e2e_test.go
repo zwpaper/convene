@@ -29,45 +29,19 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		t.Fatalf("/healthz status = %q, want ok", health["status"])
 	}
 
-	// 2. /api/v1/me without X-Actor headers -> 200 default local actor (zero-friction local browser access)
+	// 2. /api/v1/me without X-Actor-* headers -> 200 default local user (zero-friction local browser access)
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", nil, nil, nil)
-	assertStatus(t, resp, http.StatusOK, "GET /api/v1/me default local actor")
+	assertStatus(t, resp, http.StatusOK, "GET /api/v1/me default local user")
 	var meDefault MeResponse
 	readJSONResp(t, resp, &meDefault)
 	if meDefault.Principal.Source != "local" || meDefault.Principal.Kind != "human" || meDefault.Actor.Handle == "" {
 		t.Fatalf("unexpected default /api/v1/me: %+v", meDefault)
 	}
 
-	// 3. Empty X-Actor-Profile: "" -> 400
-	var prob Problem
-	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me",
-		&actorCreds{Actor: "ada", Name: "Ada"},
-		nil,
-		map[string]string{"X-Actor-Profile": ""},
-	)
-	assertStatus(t, resp, http.StatusBadRequest, "GET /api/v1/me empty X-Actor-Profile")
-	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/problem+json") {
-		t.Fatalf("400 Content-Type = %q, want application/problem+json", ct)
-	}
-	readJSONResp(t, resp, &prob)
-	if prob.Code != "invalid_actor_profile" || prob.RequestID == "" {
-		t.Fatalf("empty X-Actor-Profile problem = %+v, want invalid_actor_profile with request_id", prob)
-	}
-
-	// Invalid X-Actor-Profile values -> 400
-	for _, badProf := range []string{"bad space", "bad+plus", "bad]bracket", strings.Repeat("a", 65)} {
-		resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me",
-			&actorCreds{Actor: "ada", Name: "Ada", Profile: badProf},
-			nil, nil,
-		)
-		assertStatus(t, resp, http.StatusBadRequest, "invalid X-Actor-Profile "+badProf)
-		_ = resp.Body.Close()
-	}
-
-	// 4. Human (ada) + 1D Agent (claude via X-Actor-Profile) + Second Human (bob)
-	ada := &actorCreds{Actor: "ada", Name: "Ada Lovelace"}
-	adaClaude := &actorCreds{Actor: "ada", Name: "Ada Lovelace", Profile: "claude"}
-	bob := &actorCreds{Actor: "bob", Name: "Bob Builder"}
+	// 3. Switching users via X-Actor-Email + X-Actor-Name: Ada, Claude, and Bob
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada Lovelace"}
+	claude := &actorCreds{Email: "claude@agent.local", Name: "Claude"}
+	bob := &actorCreds{Email: "bob@example.com", Name: "Bob Builder"}
 
 	var meAdaRaw, meClaudeRaw, meBobRaw map[string]any
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", ada, nil, nil)
@@ -77,7 +51,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		t.Fatalf("/api/v1/me must not include 'can' field: %+v", meAdaRaw)
 	}
 
-	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", adaClaude, nil, nil)
+	resp = doHTTP(t, srv.URL, http.MethodGet, "/api/v1/me", claude, nil, nil)
 	assertStatus(t, resp, http.StatusOK, "me claude")
 	readJSONResp(t, resp, &meClaudeRaw)
 
@@ -98,10 +72,10 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 	if adaActor["id"] == claudeActor["id"] {
 		t.Fatalf("ada and claude must have distinct actor.id")
 	}
-	if claudePrincipal["kind"] != "agent" {
-		t.Fatalf("claude principal.kind = %v, want agent", claudePrincipal["kind"])
+	if claudePrincipal["kind"] != "human" {
+		t.Fatalf("claude principal.kind = %v, want human", claudePrincipal["kind"])
 	}
-	if claudeActor["handle"] != "claude" || claudeActor["display_name"] != "claude" || claudeActor["profile"] != nil {
+	if claudeActor["handle"] != "claude" || claudeActor["display_name"] != "Claude" || claudeActor["profile"] != nil {
 		t.Fatalf("unexpected claude actor: %+v", claudeActor)
 	}
 	if bobPrincipal["id"] == adaPrincipal["id"] {
@@ -119,7 +93,8 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		t.Fatalf("len(actors) = %d, want 4", len(actorsRes.Actors))
 	}
 
-	// 5. CSRF cross-site guard returns 403 cross_site_request on mutating /api/ requests.
+	// 4. CSRF cross-site guard returns 403 cross_site_request on mutating /api/ requests.
+	var prob Problem
 	resp = doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key":  "CSRF",
 		"name": "CSRF",
@@ -130,7 +105,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 		t.Fatalf("CSRF problem code = %q, want cross_site_request", prob.Code)
 	}
 
-	// 6. Embedded Web UI GET / serves HTML when built assets exist.
+	// 5. Embedded Web UI GET / serves HTML when built assets exist.
 	resp = doHTTP(t, srv.URL, http.MethodGet, "/", nil, nil, nil)
 	if resp.StatusCode == http.StatusOK {
 		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
@@ -175,7 +150,7 @@ func TestHTTP_IdentityAndSecurityBoundary(t *testing.T) {
 
 func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	// Create project CORE
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
@@ -334,7 +309,7 @@ func TestHTTP_ProjectFullLifecycle(t *testing.T) {
 
 func TestHTTP_LabelFullLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "LBL", "name": "Labels",
@@ -516,8 +491,8 @@ func TestHTTP_LabelFullLifecycle(t *testing.T) {
 
 func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
-	adaClaude := &actorCreds{Actor: "ada", Name: "Ada", Profile: "claude"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
+	adaClaude := &actorCreds{Email: "claude@agent.local", Name: "Claude"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "CORE", "name": "Core",
@@ -551,7 +526,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 	if t1.ReadableID != "TASK-1" || t1.LastEventID <= 0 {
 		t.Fatalf("unexpected TASK-1: %+v", t1)
 	}
-	if t1.CreatedByActor == nil || t1.CreatedByActor.Handle != "claude" || t1.CreatedByActor.Kind != "agent" || t1.CreatedByActor.Profile != nil || t1.CreatedByActor.Via != nil {
+	if t1.CreatedByActor == nil || t1.CreatedByActor.Handle != "claude" || t1.CreatedByActor.Kind != "human" || t1.CreatedByActor.Profile != nil || t1.CreatedByActor.Via != nil {
 		t.Fatalf("expected 1D claude created_by_actor with profile=nil, via=nil, got %+v", t1.CreatedByActor)
 	}
 
@@ -870,7 +845,7 @@ func TestHTTP_TaskFullLifecycleOCCAndRebalance(t *testing.T) {
 
 func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "DEP", "name": "Deps",
@@ -992,7 +967,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Actor", ada.Actor)
+		req.Header.Set("X-Actor-Email", ada.Email)
 		req.Header.Set("X-Actor-Name", ada.Name)
 		resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
 		if err != nil {
@@ -1043,7 +1018,7 @@ func TestHTTP_DependenciesDerivedBlockedAndWait(t *testing.T) {
 
 func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "QRY", "name": "Query",
@@ -1269,8 +1244,8 @@ func TestHTTP_QueryDeferTZFTS5AndPagination(t *testing.T) {
 
 func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
-	adaAgent := &actorCreds{Actor: "ada", Name: "Ada", Profile: "claude"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
+	adaAgent := &actorCreds{Email: "claude@agent.local", Name: "Claude"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "TRIO", "name": "Trio",
@@ -1333,8 +1308,8 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 	assertStatus(t, resp, http.StatusCreated, "create root comment")
 	var rootCmt Event
 	readJSONResp(t, resp, &rootCmt)
-	if rootCmt.Actor == nil || rootCmt.Actor.Handle != "claude" || rootCmt.Actor.Kind != "agent" || rootCmt.Actor.Profile != nil || rootCmt.Actor.Via != nil {
-		t.Fatalf("expected comment inline 1D agent actor claude with via=nil, got %+v", rootCmt.Actor)
+	if rootCmt.Actor == nil || rootCmt.Actor.Handle != "claude" || rootCmt.Actor.Kind != "human" || rootCmt.Actor.Profile != nil || rootCmt.Actor.Via != nil {
+		t.Fatalf("expected comment inline 1D claude actor with via=nil, got %+v", rootCmt.Actor)
 	}
 
 	// Replay
@@ -1486,7 +1461,7 @@ func TestHTTP_CollaborationTrioCommentsSubtasksBulk(t *testing.T) {
 
 func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
 		"key": "REF", "name": "Refs",
@@ -1566,7 +1541,7 @@ func TestHTTP_ExternalRefsLifecycle(t *testing.T) {
 
 func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 	srv := startServer(t)
-	ada := &actorCreds{Actor: "ada", Name: "Ada"}
+	ada := &actorCreds{Email: "ada@example.com", Name: "Ada"}
 
 	// Seed project + task
 	resp := doHTTP(t, srv.URL, http.MethodPost, "/api/v1/projects", ada, map[string]any{
@@ -1618,7 +1593,7 @@ func TestHTTP_OpsBackupAndSIGTERMWait503(t *testing.T) {
 		})
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/tasks/"+task.ReadableID+"/wait", strings.NewReader(string(reqBody)))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Actor", ada.Actor)
+		req.Header.Set("X-Actor-Email", ada.Email)
 		req.Header.Set("X-Actor-Name", ada.Name)
 		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 		if err != nil {

@@ -239,9 +239,8 @@ func (s *serverHandle) Logs() string {
 }
 
 type actorCreds struct {
-	Actor   string
-	Name    string
-	Profile string
+	Email string
+	Name  string
 }
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
@@ -273,14 +272,11 @@ func doHTTP(t *testing.T, baseURL, method, path string, actor *actorCreds, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if actor != nil {
-		if actor.Actor != "" {
-			req.Header.Set("X-Actor", actor.Actor)
+		if actor.Email != "" {
+			req.Header.Set("X-Actor-Email", actor.Email)
 		}
 		if actor.Name != "" {
 			req.Header.Set("X-Actor-Name", actor.Name)
-		}
-		if actor.Profile != "" {
-			req.Header.Set("X-Actor-Profile", actor.Profile)
 		}
 	}
 	for k, v := range headers {

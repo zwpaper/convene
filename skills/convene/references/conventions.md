@@ -16,13 +16,15 @@ Cross-cutting rules for the HTTP API. Read this before the per-domain specs.
 ## Identity headers
 
 Every `/api/v1/*` route resolves a **local-first** caller identity from optional headers, falling
-back to the server's local actor. No external identity provider is required.
+back to Git environment variables (`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL`,
+`GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME`), then the server's OS user (`local` if unavailable). No
+external identity provider is required.
 
 | Header | Required | Meaning |
 | --- | --- | --- |
-| `X-Actor-Profile` | no | Directly specifies the 1D agent identity (overrides `X-Actor` and the default local actor). At most **one** value; must be non-empty, ≤64 chars, and contain no whitespace, control characters, `+`, or `]`. An empty or invalid value → `400 invalid_actor_profile`. |
-| `X-Actor` | no | Human actor external id when `X-Actor-Profile` is omitted. Defaults to the server's local actor (`--actor`, else the OS user, else `local`). |
-| `X-Actor-Name` | no | Human actor display name when `X-Actor-Profile` is omitted. Defaults to the sanitized `X-Actor` handle. |
+| `X-Actor-Email` | no | User email / external id. Falls back to `X-Actor`, then `GIT_AUTHOR_EMAIL` / `GIT_COMMITTER_EMAIL`, then OS username, then `local`. |
+| `X-Actor` | no | Fallback alias for `X-Actor-Email` when `X-Actor-Email` is omitted. |
+| `X-Actor-Name` | no | User display name. Defaults to `GIT_AUTHOR_NAME` / `GIT_COMMITTER_NAME` / OS user name when using the default user, or the sanitized handle from `X-Actor-Email`. |
 
 Full identity resolution is in [`identity.md`](identity.md).
 
@@ -95,7 +97,6 @@ appear where noted.
 | `400` | `validation_error` | Bad field/ref/sort/filter; may include `details`. |
 | `400` | `invalid_json` | Body missing or malformed JSON. |
 | `400` | `invalid_body` | Body unreadable or larger than 2 MiB. |
-| `400` | `invalid_actor_profile` | Empty, duplicate, or invalid `X-Actor-Profile`. |
 | `401` | `unauthorized` | Internal invariant: the request reached a handler without a resolved caller. |
 | `404` | `not_found` | Unknown task, project, label, or external ref. |
 | `409` | `conflict` | Duplicate project key, duplicate external ref, label rename collision, restoring a non-deleted task, or editing/deleting a non-comment. |

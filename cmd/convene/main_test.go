@@ -78,13 +78,15 @@ func TestResolveDBPathDiscovery(t *testing.T) {
 
 func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
 	workDir := t.TempDir()
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
+	t.Setenv("GIT_COMMITTER_EMAIL", "")
+	t.Setenv("GIT_COMMITTER_NAME", "")
 
 	exec := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		full := append([]string{
 			"--cwd", workDir,
-			"--actor", "alice",
-			"--profile", "cli-agent",
 		}, args...)
 		code := run(full, &out, &errBuf)
 		return code, out.String(), errBuf.String()
@@ -109,9 +111,10 @@ func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	var alicePrincipalID, aliceActorID string
 	{
 		var out, errBuf bytes.Buffer
-		if code := run([]string{"--cwd", subDir, "--actor", "alice", "--profile", "cli-agent", "--json", "me"}, &out, &errBuf); code != 0 {
+		if code := run([]string{"--cwd", subDir, "--json", "me"}, &out, &errBuf); code != 0 {
 			t.Fatalf("me from subdir: code=%d err=%q", code, errBuf.String())
 		} else {
 			var me struct {
@@ -121,13 +124,36 @@ func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &me); err != nil {
 				t.Fatalf("me json invalid: %v (%s)", err, out.String())
 			}
-			if me.Principal.Source != "local" || me.Principal.Kind != "agent" || me.Actor.Profile != nil || me.Actor.Handle != "cli-agent" {
+			if me.Principal.Source != "local" || me.Principal.Kind != "human" || me.Principal.ExternalID != "alice@example.com" || me.Actor.Profile != nil || me.Actor.Handle != "alice" || me.Actor.DisplayName != "Alice" {
 				t.Fatalf("unexpected me: %+v", me)
 			}
+			alicePrincipalID = me.Principal.ID
+			aliceActorID = me.Actor.ID
 		}
 	}
 
-	if code, out, errStr := exec("actors"); code != 0 || !strings.Contains(out, "cli-agent") {
+	// Switching users via GIT_AUTHOR_NAME + GIT_AUTHOR_EMAIL creates a distinct local user.
+	t.Setenv("GIT_AUTHOR_EMAIL", "bob@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Bob Builder")
+	if code, out, errStr := exec("--json", "me"); code != 0 {
+		t.Fatalf("me as bob: code=%d err=%q", code, errStr)
+	} else {
+		var me struct {
+			Actor     sqlcgen.Actor     `json:"actor"`
+			Principal sqlcgen.Principal `json:"principal"`
+		}
+		if err := json.Unmarshal([]byte(out), &me); err != nil {
+			t.Fatalf("bob me json invalid: %v (%s)", err, out)
+		}
+		if me.Principal.Kind != "human" || me.Principal.ExternalID != "bob@example.com" || me.Actor.Handle != "bob" || me.Actor.DisplayName != "Bob Builder" {
+			t.Fatalf("unexpected bob me: %+v", me)
+		}
+		if me.Principal.ID == alicePrincipalID || me.Actor.ID == aliceActorID {
+			t.Fatalf("expected distinct principal & actor IDs when switching Git user")
+		}
+	}
+
+	if code, out, errStr := exec("actors"); code != 0 || !strings.Contains(out, "alice") || !strings.Contains(out, "bob") {
 		t.Fatalf("actors: code=%d out=%q err=%q", code, out, errStr)
 	}
 
@@ -235,12 +261,13 @@ func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
 
 func TestCLIOptBoolFlagsBlockedAndArchived(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "bool.db")
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
 
 	exec := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		full := append([]string{
 			"--db", dbPath,
-			"--actor", "alice",
 			"--json",
 		}, args...)
 		code := run(full, &out, &errBuf)
@@ -425,7 +452,7 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 
 	brk := broker.New()
 	svc := service.New(st, brk)
-	api := httpapi.NewServer(st, svc, identity.Config{DefaultActor: "alice"})
+	api := httpapi.NewServer(st, svc, identity.Config{DefaultEmail: "alice@example.com", DefaultName: "Alice"})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -447,7 +474,8 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 	baseURL := "http://" + ln.Addr().String()
 	createProjReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/projects", strings.NewReader(`{"key":"SD","name":"Shutdown"}`))
 	createProjReq.Header.Set("Content-Type", "application/json")
-	createProjReq.Header.Set("X-Actor", "alice")
+	createProjReq.Header.Set("X-Actor-Email", "alice@example.com")
+	createProjReq.Header.Set("X-Actor-Name", "Alice")
 	resp, err := http.DefaultClient.Do(createProjReq)
 	if err != nil {
 		t.Fatalf("create project: %v", err)
@@ -456,7 +484,8 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 
 	createTaskReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks", strings.NewReader(`{"project_id":"SD","title":"Wait task"}`))
 	createTaskReq.Header.Set("Content-Type", "application/json")
-	createTaskReq.Header.Set("X-Actor", "alice")
+	createTaskReq.Header.Set("X-Actor-Email", "alice@example.com")
+	createTaskReq.Header.Set("X-Actor-Name", "Alice")
 	tResp, err := http.DefaultClient.Do(createTaskReq)
 	if err != nil {
 		t.Fatalf("create task: %v", err)
@@ -473,7 +502,8 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 		body, _ := json.Marshal(map[string]any{"after": task.LastEventID, "timeout_ms": 20000})
 		req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks/"+task.ReadableID+"/wait", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Actor", "alice")
+		req.Header.Set("X-Actor-Email", "alice@example.com")
+		req.Header.Set("X-Actor-Name", "Alice")
 		r, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if err != nil {
 			waitDone <- -1

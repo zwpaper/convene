@@ -22,9 +22,10 @@ deferral, IANA `tz` for `due: today|week|month|overdue` windows, plus `ready`/`p
 - **Safe concurrent writers.** Every task mutation requires `If-Match: "v<version>"`; a stale write
   returns `412` with the full `current` task so the caller can reconcile in one round trip.
 - **Simple local 1D identity.** Each caller resolves cleanly to a 1D *(Principal, Actor)*
-  identity from a local default (the OS user) or an explicit actor name (`--profile` /
-  `X-Actor-Profile`), so browser, CLI, and agent callers all work without an external identity
-  provider.
+  user identity from Git environment variables (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`,
+  `GIT_COMMITTER_NAME` / `GIT_COMMITTER_EMAIL`, falling back to the OS user) or optional HTTP
+  `X-Actor-Email` / `X-Actor-Name` headers, so browser, CLI, and agent callers all work without an
+  external identity provider.
 - **Local-first storage.** A single SQLite database in WAL mode; no external services.
 
 ## Non-goals
@@ -75,10 +76,12 @@ local use. It discovers the database in this order:
 | --- | --- | --- |
 | `--db` | `CONVENE_DB` | SQLite database file path. |
 | `--cwd` | `CONVENE_CWD` | Working directory for `.convene/convene.db` discovery. |
-| `--actor` | `CONVENE_ACTOR` | Local actor identifier (defaults to the OS user). |
-| `--profile`, `--as` | `CONVENE_PROFILE` | Actor identity name (defaults to `--actor` / OS user). |
 | `--json` | — | Shorthand for `--output json`. |
 | `--output` | — | Output format: `text` (default) or `json`. |
+
+For direct CLI commands, Convene resolves the caller's user identity automatically from Git
+environment variables (`GIT_AUTHOR_EMAIL` / `GIT_COMMITTER_EMAIL` and
+`GIT_AUTHOR_NAME` / `GIT_COMMITTER_NAME`), falling back to the OS user (`local` if unavailable).
 
 ### Commands
 
@@ -140,59 +143,63 @@ convene serve --listen 127.0.0.1:8080 --db ./convene.db
 | `--no-ui` | `false` | Disable serving the embedded Web UI (API only). |
 | `--idempotency-ttl` | `168h` (7 days) | Retention TTL for stored idempotency keys; `0` disables pruning. |
 
-The global flags (`--db`, `--cwd`, `--actor`, `--profile`, `--output`) apply here too. The server
-has no authentication, so it logs a warning if `--listen` binds to a non-loopback address.
+The global flags (`--db`, `--cwd`, `--json`, `--output`) apply here too. The server has no
+authentication, so it logs a warning if `--listen` binds to a non-loopback address.
 
 ### Local 1D identity
 
-Every `/api/v1/*` request resolves to a 1D identity (`principal` + its single `actor`) from
-optional headers, falling back to the server's local actor. The embedded Web UI sends no identity
-headers by default, so browser requests resolve as the server's local actor automatically (or as
-the chosen agent when switched in the UI).
+Every `/api/v1/*` request resolves to a 1D user identity (`principal` with `kind: "human"`,
+`source: "local"` + its single `actor` with `profile: null`) from optional headers, falling back
+to the server's default user from Git environment variables (`GIT_AUTHOR_EMAIL` /
+`GIT_COMMITTER_EMAIL` and `GIT_AUTHOR_NAME` / `GIT_COMMITTER_NAME`, else the OS user, else
+`local`). The embedded Web UI sends no identity headers, so browser requests resolve as the
+server's default local user automatically.
 
 | Header | Purpose |
 | --- | --- |
-| `X-Actor-Profile` | Direct 1D agent actor identity (overrides `X-Actor` and the default local actor). At most **one** value; must be non-empty, ≤64 chars, and contain no whitespace, control characters, `+`, or `]`. An empty or invalid value returns `400 invalid_actor_profile`. |
-| `X-Actor` | Human actor external id when `X-Actor-Profile` is omitted. Defaults to the server's local actor (`--actor`, else the OS user, else `local`). |
-| `X-Actor-Name` | Human actor display name when `X-Actor-Profile` is omitted. Defaults to the sanitized `X-Actor` handle. |
-
-With `X-Actor-Profile: claude` (or `--profile claude` in the CLI), the caller acts directly as the
-1D agent `claude` (`kind: "agent"`, `handle: "claude"`, `display_name: "claude"`, `profile: null`,
-`via: null`). Without `X-Actor-Profile`, the caller resolves as the 1D human identity from
-`X-Actor` (or the local default).
+| `X-Actor-Email` | User email / external id (falls back to `X-Actor`, then `GIT_AUTHOR_EMAIL` / `GIT_COMMITTER_EMAIL`, then the OS user, then `local`). |
+| `X-Actor` | Fallback alias for `X-Actor-Email` when `X-Actor-Email` is omitted. |
+| `X-Actor-Name` | User display name (defaults to `GIT_AUTHOR_NAME` / `GIT_COMMITTER_NAME` / OS user name when using the default user, or the sanitized handle from `X-Actor-Email`). |
 
 ### HTTP walkthrough
 
 ```bash
 export CONVENE_URL="http://127.0.0.1:8080"
-export CONVENE_ACTOR="claude"          # sent as X-Actor-Profile
+export CONVENE_ACTOR_EMAIL="claude@agent.local"
+export CONVENE_ACTOR_NAME="Claude"
 
-# Who am I? (agent profile via X-Actor-Profile)
-curl -sS "$CONVENE_URL/api/v1/me" -H "X-Actor-Profile: $CONVENE_ACTOR"
+# Who am I?
+curl -sS "$CONVENE_URL/api/v1/me" \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 
 # Create a project.
 curl -sS -X POST "$CONVENE_URL/api/v1/projects" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" \
+  -H 'Content-Type: application/json' \
   -d '{"key":"CONV","name":"Convene"}'
 
 # Create a task (idempotent), capturing the ETag.
 curl -sS -D - -X POST "$CONVENE_URL/api/v1/tasks" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" \
+  -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: create-task-001' \
   -d '{"project_id":"CONV","title":"Ship the HTTP docs","priority":1}'
 # -> 201 Created, ETag: "v1"
 
 # Read it back and capture its version.
-curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" -H "X-Actor-Profile: $CONVENE_ACTOR"
+curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 
 # Mutate with mandatory If-Match.
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" \
+  -H 'Content-Type: application/json' \
   -H 'If-Match: "v1"' -d '{"status":"in_progress"}'
 
 # Discover work assigned to this actor.
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" \
+  -H 'Content-Type: application/json' \
   -d '{"assignee_me":true,"statuses":["todo","in_progress"]}'
 ```
 
@@ -220,7 +227,7 @@ The dev server proxies `/api` and `/healthz` to `CONVENE_API_URL` (default
 
 ```
 cmd/convene/            Single binary: CLI commands, serve, flags, store + service wiring
-internal/identity/      Local-first identity: X-Actor headers -> (Principal, Actor) resolution
+internal/identity/      Local-first identity: Git env / X-Actor-Email & X-Actor-Name -> (Principal, Actor)
 internal/httpapi/       Routes, JSON encode/decode, RFC 9457 problems, OCC + idempotency
 internal/service/       Domain logic: tasks, projects, labels, deps, events, wait
 internal/store/         SQLite store (WAL), goose migrations, sqlc-generated queries

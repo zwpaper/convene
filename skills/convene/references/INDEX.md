@@ -16,4 +16,4 @@ optimistic concurrency, idempotency, error codes) that every other spec assumes.
 Every route is served by `convene serve` and mirrors `internal/httpapi/server.go` plus the handlers
 in `internal/httpapi/handlers_*.go`. All routes are relative to the server root
 (`http://127.0.0.1:8080`); every `/api/v1/*` route resolves a local-first caller identity from the
-optional `X-Actor` headers (see [`identity.md`](identity.md)).
+optional `X-Actor-Email` / `X-Actor-Name` headers (see [`identity.md`](identity.md)).

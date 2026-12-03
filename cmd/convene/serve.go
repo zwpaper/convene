@@ -88,9 +88,7 @@ func runServe(opts *cliOptions, args []string, _ io.Writer, stderr io.Writer) in
 	svc := service.NewWithShutdown(st, brk, ctx.Done())
 	uiHandler, webuiEmbedded := resolveWebUI(noUI)
 
-	api := httpapi.NewServerWithUI(st, svc, identity.Config{
-		DefaultActor: opts.actor,
-	}, uiHandler)
+	api := httpapi.NewServerWithUI(st, svc, identity.Config{}, uiHandler)
 
 	httpSrv := newHTTPServer(connCtx, listenAddr, api)
 

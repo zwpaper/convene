@@ -2,9 +2,9 @@ package identity_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,13 +32,84 @@ func openTestStore(t *testing.T) *store.Store {
 	return s
 }
 
-func TestLocalDefaultActorAndFastPath(t *testing.T) {
+func clearGitUserEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_COMMITTER_EMAIL", "")
+	t.Setenv("GIT_COMMITTER_NAME", "")
+}
+
+func TestDefaultUserFromEnvAndFallbacks(t *testing.T) {
+	t.Run("GIT_AUTHOR overrides GIT_COMMITTER and OS user", func(t *testing.T) {
+		clearGitUserEnv(t)
+		t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.com")
+		t.Setenv("GIT_COMMITTER_NAME", "Committer User")
+		t.Setenv("GIT_AUTHOR_EMAIL", "author@example.com")
+		t.Setenv("GIT_AUTHOR_NAME", "Author User")
+
+		email, name := identity.DefaultUserFromEnv()
+		if email != "author@example.com" || name != "Author User" {
+			t.Fatalf("DefaultUserFromEnv = (%q, %q), want (author@example.com, Author User)", email, name)
+		}
+	})
+
+	t.Run("falls back to GIT_COMMITTER when GIT_AUTHOR is unset", func(t *testing.T) {
+		clearGitUserEnv(t)
+		t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.com")
+		t.Setenv("GIT_COMMITTER_NAME", "Committer User")
+
+		email, name := identity.DefaultUserFromEnv()
+		if email != "committer@example.com" || name != "Committer User" {
+			t.Fatalf("DefaultUserFromEnv = (%q, %q), want (committer@example.com, Committer User)", email, name)
+		}
+	})
+
+	t.Run("partial GIT_AUTHOR falls back per-field to GIT_COMMITTER", func(t *testing.T) {
+		clearGitUserEnv(t)
+		t.Setenv("GIT_AUTHOR_EMAIL", "author@example.com")
+		t.Setenv("GIT_COMMITTER_EMAIL", "committer@example.com")
+		t.Setenv("GIT_COMMITTER_NAME", "Committer User")
+
+		email, name := identity.DefaultUserFromEnv()
+		if email != "author@example.com" || name != "Committer User" {
+			t.Fatalf("DefaultUserFromEnv = (%q, %q), want (author@example.com, Committer User)", email, name)
+		}
+	})
+
+	t.Run("falls back to OS user when Git env vars are unset", func(t *testing.T) {
+		clearGitUserEnv(t)
+
+		email, name := identity.DefaultUserFromEnv()
+		wantEmail := "local"
+		var wantName string
+		if u, err := user.Current(); err == nil {
+			if uname := strings.TrimSpace(u.Username); uname != "" {
+				wantEmail = uname
+			}
+			wantName = strings.TrimSpace(u.Name)
+		}
+		if wantName == "" {
+			wantName = wantEmail
+			if at := strings.IndexByte(wantName, '@'); at > 0 {
+				wantName = wantName[:at]
+			}
+		}
+
+		if email != wantEmail || name != wantName {
+			t.Fatalf("DefaultUserFromEnv = (%q, %q), want (%q, %q)", email, name, wantEmail, wantName)
+		}
+	})
+}
+
+func TestLocalDefaultUserAndFastPath(t *testing.T) {
+	clearGitUserEnv(t)
 	s := openTestStore(t)
 
 	var gotCaller identity.Caller
 	mw := identity.Middleware(s, identity.Config{
-		DefaultActor:       "alice",
-		DefaultDisplayName: "Alice Local",
+		DefaultEmail: "alice@example.com",
+		DefaultName:  "Alice Local",
 	})
 	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, ok := identity.FromContext(r.Context())
@@ -49,7 +120,7 @@ func TestLocalDefaultActorAndFastPath(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// Request without X-Actor headers falls back to DefaultActor / DefaultDisplayName.
+	// Request without X-Actor-* headers falls back to DefaultEmail / DefaultName.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -62,7 +133,7 @@ func TestLocalDefaultActorAndFastPath(t *testing.T) {
 	if gotCaller.Principal.Source != "local" || gotCaller.Principal.Kind != "human" {
 		t.Fatalf("unexpected principal source/kind: %+v", gotCaller.Principal)
 	}
-	if gotCaller.Principal.Handle != "alice" || gotCaller.Principal.ExternalID != "alice" {
+	if gotCaller.Principal.Handle != "alice" || gotCaller.Principal.ExternalID != "alice@example.com" {
 		t.Fatalf("unexpected principal: %+v", gotCaller.Principal)
 	}
 	if gotCaller.Actor.Profile != nil || gotCaller.Actor.Handle != "alice" || gotCaller.Actor.DisplayName != "Alice Local" {
@@ -84,9 +155,9 @@ func TestLocalDefaultActorAndFastPath(t *testing.T) {
 		t.Fatalf("expected fast-path not to bump updated_at (%d != %d)", gotCaller.Actor.UpdatedAt, firstUpdatedAt)
 	}
 
-	// Explicit X-Actor-Name updates display_name while preserving IDs.
+	// Explicit X-Actor-Email + X-Actor-Name updates display_name while preserving IDs.
 	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-	req3.Header.Set("X-Actor", "alice")
+	req3.Header.Set("X-Actor-Email", "alice@example.com")
 	req3.Header.Set("X-Actor-Name", "Alice Updated")
 	rec3 := httptest.NewRecorder()
 	handler.ServeHTTP(rec3, req3)
@@ -94,217 +165,191 @@ func TestLocalDefaultActorAndFastPath(t *testing.T) {
 		t.Fatalf("third request status = %d, want 200", rec3.Code)
 	}
 	if gotCaller.Principal.ID != firstPrincipalID || gotCaller.Actor.ID != firstActorID {
-		t.Fatalf("expected preserved IDs on profile update")
+		t.Fatalf("expected preserved IDs on display name update")
 	}
 	if gotCaller.Actor.DisplayName != "Alice Updated" {
 		t.Fatalf("display_name = %q, want Alice Updated", gotCaller.Actor.DisplayName)
 	}
 }
 
-func TestLocalDefaultActorFallsBackToOSUser(t *testing.T) {
-	s := openTestStore(t)
+func TestMiddlewareFallsBackToGitEnvAndOSUser(t *testing.T) {
+	t.Run("Git env vars", func(t *testing.T) {
+		clearGitUserEnv(t)
+		t.Setenv("GIT_AUTHOR_EMAIL", "ada@example.com")
+		t.Setenv("GIT_AUTHOR_NAME", "Ada Lovelace")
 
-	var gotCaller identity.Caller
-	mw := identity.Middleware(s, identity.Config{})
-	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotCaller, _ = identity.FromContext(r.Context())
-		w.WriteHeader(http.StatusOK)
-	}))
+		s := openTestStore(t)
+		var gotCaller identity.Caller
+		mw := identity.Middleware(s, identity.Config{})
+		handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotCaller, _ = identity.FromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
-	}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
 
-	want := identity.DefaultLocalActor()
-	if want == "" {
-		t.Fatal("DefaultLocalActor returned empty string")
-	}
-	if gotCaller.Principal.ExternalID != want || gotCaller.Principal.Source != "local" {
-		t.Fatalf("got principal %+v, want external_id=%q source=local", gotCaller.Principal, want)
-	}
+		if gotCaller.Principal.ExternalID != "ada@example.com" || gotCaller.Principal.Handle != "ada" || gotCaller.Principal.Kind != "human" || gotCaller.Principal.Source != "local" {
+			t.Fatalf("unexpected principal: %+v", gotCaller.Principal)
+		}
+		if gotCaller.Actor.Profile != nil || gotCaller.Actor.Handle != "ada" || gotCaller.Actor.DisplayName != "Ada Lovelace" {
+			t.Fatalf("unexpected actor: %+v", gotCaller.Actor)
+		}
+	})
+
+	t.Run("OS user fallback", func(t *testing.T) {
+		clearGitUserEnv(t)
+		s := openTestStore(t)
+
+		var gotCaller identity.Caller
+		mw := identity.Middleware(s, identity.Config{})
+		handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotCaller, _ = identity.FromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+
+		wantEmail, wantName := identity.DefaultUserFromEnv()
+		if gotCaller.Principal.ExternalID != wantEmail || gotCaller.Principal.Source != "local" || gotCaller.Principal.Kind != "human" {
+			t.Fatalf("got principal %+v, want external_id=%q source=local kind=human", gotCaller.Principal, wantEmail)
+		}
+		if gotCaller.Actor.DisplayName != wantName {
+			t.Fatalf("got display_name %q, want %q", gotCaller.Actor.DisplayName, wantName)
+		}
+	})
 }
 
-func TestLocalWithXActorAndProfile1D(t *testing.T) {
+func TestMiddlewareXActorHeaders(t *testing.T) {
+	clearGitUserEnv(t)
 	s := openTestStore(t)
 
 	mw := identity.Middleware(s, identity.Config{
-		DefaultActor:       "default-user",
-		DefaultDisplayName: "Default User",
+		DefaultEmail: "default@example.com",
+		DefaultName:  "Default User",
 	})
 
-	call := func(actor, name, profile string) identity.Caller {
+	call := func(headers map[string]string) identity.Caller {
 		var out identity.Caller
 		h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			out, _ = identity.FromContext(r.Context())
 			w.WriteHeader(http.StatusOK)
 		}))
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-		if actor != "" {
-			req.Header.Set("X-Actor", actor)
-		}
-		if name != "" {
-			req.Header.Set("X-Actor-Name", name)
-		}
-		if profile != "" {
-			req.Header.Set("X-Actor-Profile", profile)
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("call(%q, %q, %q) status = %d, want 200; body=%s", actor, name, profile, rec.Code, rec.Body.String())
+			t.Fatalf("call(%v) status = %d, want 200; body=%s", headers, rec.Code, rec.Body.String())
 		}
 		return out
 	}
 
-	humanCaller := call("zw", "ZW", "")
-	agentCaller := call("zw", "ZW", "codex-reviewer")
-	claudeCaller := call("", "", "claude")
-	bobCaller := call("bob", "", "")
+	// X-Actor-Email + X-Actor-Name
+	ada := call(map[string]string{
+		"X-Actor-Email": "ada@example.com",
+		"X-Actor-Name":  "Ada Lovelace",
+	})
+	if ada.Principal.Kind != "human" || ada.Principal.ExternalID != "ada@example.com" || ada.Actor.Handle != "ada" || ada.Actor.DisplayName != "Ada Lovelace" || ada.Actor.Profile != nil {
+		t.Fatalf("unexpected ada caller: %+v", ada)
+	}
 
-	if humanCaller.Principal.Kind != "human" {
-		t.Fatalf("human principal kind = %q, want human", humanCaller.Principal.Kind)
+	// X-Actor-Email takes precedence over X-Actor
+	override := call(map[string]string{
+		"X-Actor-Email": "claude@agent.local",
+		"X-Actor":       "ignored@example.com",
+		"X-Actor-Name":  "Claude",
+	})
+	if override.Principal.ExternalID != "claude@agent.local" || override.Actor.Handle != "claude" || override.Actor.DisplayName != "Claude" {
+		t.Fatalf("unexpected override caller: %+v", override)
 	}
-	if humanCaller.Principal.ID == agentCaller.Principal.ID {
-		t.Fatalf("expected distinct principal IDs for 1D human vs agent, got %s", humanCaller.Principal.ID)
+	if override.Principal.ID == ada.Principal.ID || override.Actor.ID == ada.Actor.ID {
+		t.Fatalf("expected distinct principal & actor IDs for claude vs ada")
 	}
-	if humanCaller.Actor.ID == agentCaller.Actor.ID {
-		t.Fatalf("expected distinct actor IDs for human vs agent")
+
+	// X-Actor fallback when X-Actor-Email is omitted, and handle fallback when X-Actor-Name is omitted
+	bob := call(map[string]string{
+		"X-Actor": "bob@example.com",
+	})
+	if bob.Principal.ExternalID != "bob@example.com" || bob.Actor.Handle != "bob" || bob.Actor.DisplayName != "bob" {
+		t.Fatalf("unexpected bob caller (must not inherit DefaultName): %+v", bob)
 	}
-	if agentCaller.Principal.Kind != "agent" {
-		t.Fatalf("agent principal kind = %q, want agent", agentCaller.Principal.Kind)
-	}
-	if agentCaller.Actor.Profile != nil {
-		t.Fatalf("expected nil profile in 1D identity, got %v", *agentCaller.Actor.Profile)
-	}
-	if agentCaller.Actor.Handle != "codex-reviewer" {
-		t.Fatalf("agent handle = %q, want codex-reviewer", agentCaller.Actor.Handle)
-	}
-	if agentCaller.Actor.DisplayName != "codex-reviewer" {
-		t.Fatalf("agent display_name = %q, want codex-reviewer", agentCaller.Actor.DisplayName)
-	}
-	if claudeCaller.Principal.Kind != "agent" || claudeCaller.Actor.Profile != nil || claudeCaller.Actor.Handle != "claude" || claudeCaller.Actor.DisplayName != "claude" {
-		t.Fatalf("unexpected claude caller: %+v", claudeCaller)
-	}
-	if claudeCaller.Principal.ID == humanCaller.Principal.ID || claudeCaller.Actor.ID == humanCaller.Actor.ID {
-		t.Fatalf("expected distinct principal & actor IDs for claude vs zw")
-	}
-	if bobCaller.Principal.ID == humanCaller.Principal.ID {
-		t.Fatalf("expected distinct principals for zw vs bob")
-	}
-	if bobCaller.Principal.Kind != "human" {
-		t.Fatalf("bob principal kind = %q, want human", bobCaller.Principal.Kind)
-	}
-	if bobCaller.Actor.DisplayName != "bob" {
-		t.Fatalf("bob display_name = %q, want bob (not DefaultDisplayName)", bobCaller.Actor.DisplayName)
+	if bob.Principal.ID == ada.Principal.ID || bob.Actor.ID == ada.Actor.ID {
+		t.Fatalf("expected distinct principal & actor IDs for bob vs ada")
 	}
 }
 
-func TestActorProfileRejections(t *testing.T) {
-	s := openTestStore(t)
-	mw := identity.Middleware(s, identity.Config{DefaultActor: "alice"})
-
-	nextOK := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	assertProblemCode := func(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) {
-		t.Helper()
-		if rec.Code != wantStatus {
-			t.Fatalf("status = %d, want %d; body=%s", rec.Code, wantStatus, rec.Body.String())
-		}
-		var body map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatalf("unmarshal problem: %v", err)
-		}
-		if body["code"] != wantCode {
-			t.Fatalf("problem code = %v, want %q", body["code"], wantCode)
-		}
-	}
-
-	t.Run("bad X-Actor-Profile returns 400", func(t *testing.T) {
-		badProfiles := []string{
-			"",
-			" ",
-			"agent one",
-			"agent\ttwo",
-			"agent+plus",
-			"agent]bracket",
-			"agent\x00ctrl",
-			strings.Repeat("a", 65),
-		}
-		for _, prof := range badProfiles {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-			req.Header["X-Actor-Profile"] = []string{prof}
-			rec := httptest.NewRecorder()
-			mw(nextOK).ServeHTTP(rec, req)
-			assertProblemCode(t, rec, http.StatusBadRequest, "invalid_actor_profile")
-		}
-	})
-
-	t.Run("multiple X-Actor-Profile headers return 400", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-		req.Header["X-Actor-Profile"] = []string{"planner", "reviewer"}
-		rec := httptest.NewRecorder()
-		mw(nextOK).ServeHTTP(rec, req)
-		assertProblemCode(t, rec, http.StatusBadRequest, "invalid_actor_profile")
-	})
-}
-
-func TestResolveLocalCallerDirect(t *testing.T) {
+func TestResolveLocalUserDirect(t *testing.T) {
+	clearGitUserEnv(t)
 	s := openTestStore(t)
 	ctx := context.Background()
 
-	human, err := identity.ResolveLocalCaller(ctx, s, "ada", "Ada Lovelace", "")
+	human, err := identity.ResolveLocalUser(ctx, s, "ada@example.com", "Ada Lovelace")
 	if err != nil {
-		t.Fatalf("ResolveLocalCaller human: %v", err)
+		t.Fatalf("ResolveLocalUser human: %v", err)
 	}
-	if human.Principal.Source != "local" || human.Principal.Kind != "human" {
+	if human.Principal.Source != "local" || human.Principal.Kind != "human" || human.Principal.ExternalID != "ada@example.com" {
 		t.Fatalf("unexpected principal: %+v", human.Principal)
 	}
 	if human.Actor.Profile != nil || human.Actor.Handle != "ada" || human.Actor.DisplayName != "Ada Lovelace" {
 		t.Fatalf("unexpected human actor: %+v", human.Actor)
 	}
 
-	agent, err := identity.ResolveLocalCaller(ctx, s, "ada", "Ada Lovelace", "claude")
+	// Sanitized email handle falls back as display name when name is empty.
+	emailOnly, err := identity.ResolveLocalUser(ctx, s, "grace@example.com", "")
 	if err != nil {
-		t.Fatalf("ResolveLocalCaller agent: %v", err)
+		t.Fatalf("ResolveLocalUser email only: %v", err)
 	}
-	if agent.Principal.ID == human.Principal.ID {
-		t.Fatalf("expected distinct principal IDs for ada vs claude, got %s", agent.Principal.ID)
-	}
-	if agent.Actor.ID == human.Actor.ID {
-		t.Fatalf("expected distinct actor IDs for human vs agent")
-	}
-	if agent.Principal.Kind != "agent" {
-		t.Fatalf("agent principal kind = %q, want agent", agent.Principal.Kind)
-	}
-	if agent.Actor.Profile != nil || agent.Actor.Handle != "claude" || agent.Actor.DisplayName != "claude" {
-		t.Fatalf("unexpected agent actor: %+v", agent.Actor)
+	if emailOnly.Principal.Kind != "human" || emailOnly.Actor.Handle != "grace" || emailOnly.Actor.DisplayName != "grace" {
+		t.Fatalf("unexpected emailOnly actor: %+v", emailOnly)
 	}
 
-	// Sanitized email handle falls back as display name when displayName is empty.
-	emailHuman, err := identity.ResolveLocalCaller(ctx, s, "ada@example.com", "", "")
+	// Empty email/name falls back to Git env vars, then OS user.
+	t.Setenv("GIT_AUTHOR_EMAIL", "git-author@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Git Author")
+	fromAuthor, err := identity.ResolveLocalUser(ctx, s, "", "")
 	if err != nil {
-		t.Fatalf("ResolveLocalCaller email human: %v", err)
+		t.Fatalf("ResolveLocalUser from GIT_AUTHOR: %v", err)
 	}
-	if emailHuman.Principal.Kind != "human" || emailHuman.Actor.Handle != "ada" || emailHuman.Actor.DisplayName != "ada" {
-		t.Fatalf("unexpected email human actor: %+v", emailHuman)
+	if fromAuthor.Principal.ExternalID != "git-author@example.com" || fromAuthor.Actor.Handle != "git-author" || fromAuthor.Actor.DisplayName != "Git Author" {
+		t.Fatalf("unexpected fromAuthor caller: %+v", fromAuthor)
 	}
 
-	// Empty actor falls back to OS user / "local".
-	def, err := identity.ResolveLocalCaller(ctx, s, "", "", "")
+	// Clearing GIT_AUTHOR falls back to GIT_COMMITTER.
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_COMMITTER_EMAIL", "git-committer@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Git Committer")
+	fromCommitter, err := identity.ResolveLocalUser(ctx, s, "", "")
 	if err != nil {
-		t.Fatalf("ResolveLocalCaller default: %v", err)
+		t.Fatalf("ResolveLocalUser from GIT_COMMITTER: %v", err)
 	}
-	if def.Principal.ExternalID != identity.DefaultLocalActor() {
-		t.Fatalf("default external_id = %q, want %q", def.Principal.ExternalID, identity.DefaultLocalActor())
+	if fromCommitter.Principal.ExternalID != "git-committer@example.com" || fromCommitter.Actor.Handle != "git-committer" || fromCommitter.Actor.DisplayName != "Git Committer" {
+		t.Fatalf("unexpected fromCommitter caller: %+v", fromCommitter)
+	}
+	if fromCommitter.Principal.ID == fromAuthor.Principal.ID || fromCommitter.Actor.ID == fromAuthor.Actor.ID {
+		t.Fatalf("expected distinct principal & actor IDs for different emails")
 	}
 
-	// Invalid profile returns validation error.
-	if _, err := identity.ResolveLocalCaller(ctx, s, "ada", "Ada", "bad profile"); err == nil {
-		t.Fatal("expected error for invalid profile")
+	// Clearing all Git env vars falls back to DefaultUserFromEnv() (OS user / "local").
+	clearGitUserEnv(t)
+	def, err := identity.ResolveLocalUser(ctx, s, "", "")
+	if err != nil {
+		t.Fatalf("ResolveLocalUser default: %v", err)
+	}
+	wantEmail, wantName := identity.DefaultUserFromEnv()
+	if def.Principal.ExternalID != wantEmail || def.Actor.DisplayName != wantName {
+		t.Fatalf("default = (%q, %q), want (%q, %q)", def.Principal.ExternalID, def.Actor.DisplayName, wantEmail, wantName)
 	}
 }

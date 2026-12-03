@@ -28,42 +28,6 @@ import type {
   WaitResult,
 } from './types';
 
-const ACTOR_PROFILE_STORAGE_KEY = 'convene.actor_profile';
-
-export function getStoredActorProfile(): string {
-  try {
-    return localStorage.getItem(ACTOR_PROFILE_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setStoredActorProfile(profile: string): void {
-  const trimmed = profile.trim();
-  try {
-    if (!trimmed) {
-      localStorage.removeItem(ACTOR_PROFILE_STORAGE_KEY);
-    } else {
-      localStorage.setItem(ACTOR_PROFILE_STORAGE_KEY, trimmed);
-    }
-  } catch {
-    // ignore storage failures
-  }
-}
-
-export function validateActorProfile(profile: string): string | null {
-  if (!profile) return null;
-  if (profile.length > 64) return 'Profile must be at most 64 characters';
-  if (/\s/.test(profile)) return 'Profile must not contain whitespace';
-  if (/[\u0000-\u001F\u007F]/.test(profile)) {
-    return 'Profile must not contain control characters';
-  }
-  if (profile.includes('+') || profile.includes(']')) {
-    return 'Profile must not contain "+" or "]"';
-  }
-  return null;
-}
-
 export function newIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -125,11 +89,6 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 
   if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json';
-  }
-
-  const profile = getStoredActorProfile();
-  if (profile) {
-    headers['X-Actor-Profile'] = profile;
   }
 
   if (opts.idempotencyKey) {

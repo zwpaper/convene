@@ -25,28 +25,21 @@ import (
 type cliOptions struct {
 	db         string
 	cwd        string
-	actor      string
-	profile    string
 	jsonOutput bool
 	output     string
 }
 
 func defaultCLIOptions() cliOptions {
 	return cliOptions{
-		db:      strings.TrimSpace(os.Getenv("CONVENE_DB")),
-		cwd:     strings.TrimSpace(os.Getenv("CONVENE_CWD")),
-		actor:   strings.TrimSpace(os.Getenv("CONVENE_ACTOR")),
-		profile: strings.TrimSpace(os.Getenv("CONVENE_PROFILE")),
-		output:  "text",
+		db:     strings.TrimSpace(os.Getenv("CONVENE_DB")),
+		cwd:    strings.TrimSpace(os.Getenv("CONVENE_CWD")),
+		output: "text",
 	}
 }
 
 func registerGlobalFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.StringVar(&opts.db, "db", opts.db, "SQLite database file path (env CONVENE_DB)")
 	fs.StringVar(&opts.cwd, "cwd", opts.cwd, "Working directory for .convene/convene.db discovery (env CONVENE_CWD)")
-	fs.StringVar(&opts.actor, "actor", opts.actor, "Local actor identifier (env CONVENE_ACTOR, default OS user)")
-	fs.StringVar(&opts.profile, "profile", opts.profile, "Actor identity name (env CONVENE_PROFILE, default OS user)")
-	fs.StringVar(&opts.profile, "as", opts.profile, "Alias for --profile")
 	fs.BoolVar(&opts.jsonOutput, "json", opts.jsonOutput, "Shorthand for --output json")
 	fs.StringVar(&opts.output, "output", opts.output, "Output format: text or json")
 }
@@ -160,7 +153,7 @@ func openApp(ctx context.Context, opts *cliOptions) (*appContext, error) {
 	if err != nil {
 		return nil, err
 	}
-	caller, err := identity.ResolveLocalCaller(ctx, st, opts.actor, "", opts.profile)
+	caller, err := identity.ResolveLocalUser(ctx, st, "", "")
 	if err != nil {
 		_ = st.Close()
 		return nil, err

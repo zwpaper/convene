@@ -81,8 +81,6 @@ func printRootUsage(w io.Writer) {
 Global flags:
   --db               SQLite database file path (env CONVENE_DB)
   --cwd              Working directory for .convene/convene.db lookup (env CONVENE_CWD)
-  --actor            Local actor identifier (env CONVENE_ACTOR, default OS user)
-  --profile, --as    Actor identity name (env CONVENE_PROFILE, default OS user)
   --json             Shorthand for --output json
   --output           Output format: text | json (default text)
 
@@ -122,7 +120,7 @@ func runInit(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 	}
 	defer func() { _ = st.Close() }()
 
-	caller, err := identity.ResolveLocalCaller(ctx, st, opts.actor, "", opts.profile)
+	caller, err := identity.ResolveLocalUser(ctx, st, "", "")
 	if err != nil {
 		return writeError(err, opts, stderr)
 	}
@@ -671,7 +669,7 @@ func firstNonGlobalTaskArg(args []string) string {
 			if !hasEq && i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
 				i++
 			}
-		case "db", "cwd", "actor", "profile", "as", "output":
+		case "db", "cwd", "output":
 			if !hasEq && i+1 < len(args) {
 				i++
 			}

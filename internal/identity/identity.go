@@ -2,14 +2,9 @@ package identity
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"unicode"
 
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
-
-const maxProfileLength = 64
 
 // Caller represents the resolved 1D identity (Principal + Actor) for a request.
 type Caller struct {
@@ -28,26 +23,4 @@ func WithCaller(ctx context.Context, caller Caller) context.Context {
 func FromContext(ctx context.Context) (Caller, bool) {
 	c, ok := ctx.Value(callerContextKey{}).(Caller)
 	return c, ok
-}
-
-// ValidateProfile checks that an X-Actor-Profile / --profile value is safe and bounded.
-func ValidateProfile(profile string) error {
-	if profile == "" {
-		return errors.New("profile must not be empty")
-	}
-	if len(profile) > maxProfileLength {
-		return fmt.Errorf("profile exceeds maximum length of %d characters", maxProfileLength)
-	}
-	for _, r := range profile {
-		if unicode.IsSpace(r) {
-			return errors.New("profile must not contain whitespace")
-		}
-		if unicode.IsControl(r) {
-			return errors.New("profile must not contain control characters")
-		}
-		if r == '+' || r == ']' {
-			return fmt.Errorf("profile must not contain %q", r)
-		}
-	}
-	return nil
 }

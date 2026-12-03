@@ -18,24 +18,28 @@ import (
 )
 
 type cliRunner struct {
-	t       *testing.T
-	cwd     string
-	actor   string
-	profile string
+	t              *testing.T
+	cwd            string
+	gitAuthorEmail string
+	gitAuthorName  string
 }
 
 func (r *cliRunner) run(args ...string) (int, string, string) {
 	r.t.Helper()
 	full := []string{"--cwd", r.cwd}
-	if r.actor != "" {
-		full = append(full, "--actor", r.actor)
-	}
-	if r.profile != "" {
-		full = append(full, "--profile", r.profile)
-	}
 	full = append(full, args...)
 
 	cmd := exec.Command(conveneBin, full...)
+	env := os.Environ()
+	if r.gitAuthorEmail != "" || r.gitAuthorName != "" {
+		env = append(env,
+			"GIT_AUTHOR_EMAIL="+r.gitAuthorEmail,
+			"GIT_AUTHOR_NAME="+r.gitAuthorName,
+			"GIT_COMMITTER_EMAIL=",
+			"GIT_COMMITTER_NAME=",
+		)
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -80,15 +84,16 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 	workDir := t.TempDir()
 
 	human := &cliRunner{
-		t:     t,
-		cwd:   workDir,
-		actor: "ada",
+		t:              t,
+		cwd:            workDir,
+		gitAuthorEmail: "ada@example.com",
+		gitAuthorName:  "Ada Lovelace",
 	}
-	agent := &cliRunner{
-		t:       t,
-		cwd:     workDir,
-		actor:   "ada",
-		profile: "claude",
+	claude := &cliRunner{
+		t:              t,
+		cwd:            workDir,
+		gitAuthorEmail: "claude@agent.local",
+		gitAuthorName:  "Claude",
 	}
 
 	// 1. init (creates .convene/convene.db directly on disk, no daemon running)
@@ -103,26 +108,31 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	subRunner := &cliRunner{t: t, cwd: subDir, actor: "ada"}
+	subRunner := &cliRunner{
+		t:              t,
+		cwd:            subDir,
+		gitAuthorEmail: "ada@example.com",
+		gitAuthorName:  "Ada Lovelace",
+	}
 	var meSub MeResponse
 	subRunner.mustJSON(&meSub, "me")
-	if meSub.Principal.Source != "local" || meSub.Actor.Handle != "ada" {
+	if meSub.Principal.Source != "local" || meSub.Principal.ExternalID != "ada@example.com" || meSub.Actor.Handle != "ada" {
 		t.Fatalf("me from subdir unexpected: %+v", meSub)
 	}
 
-	// 2. me, actors (1D agent identity via --profile claude)
-	out, _ = agent.mustOK("me")
-	if !strings.Contains(out, "actor=claude") || !strings.Contains(out, "kind=agent") {
+	// 2. me, actors (1D user identity switched via GIT_AUTHOR_NAME + GIT_AUTHOR_EMAIL)
+	out, _ = claude.mustOK("me")
+	if !strings.Contains(out, "actor=claude") || !strings.Contains(out, "kind=human") {
 		t.Fatalf("me text unexpected: %q", out)
 	}
-	var meAgent, meHuman MeResponse
-	agent.mustJSON(&meAgent, "me")
+	var meClaude, meHuman MeResponse
+	claude.mustJSON(&meClaude, "me")
 	human.mustJSON(&meHuman, "me")
-	if meAgent.Principal.ID == meHuman.Principal.ID || meAgent.Actor.ID == meHuman.Actor.ID {
-		t.Fatalf("expected distinct principal and actor IDs for 1D identity: human=%+v agent=%+v", meHuman, meAgent)
+	if meClaude.Principal.ID == meHuman.Principal.ID || meClaude.Actor.ID == meHuman.Actor.ID {
+		t.Fatalf("expected distinct principal and actor IDs for 1D identity: human=%+v claude=%+v", meHuman, meClaude)
 	}
-	if meAgent.Principal.Kind != "agent" || meAgent.Actor.Handle != "claude" || meAgent.Actor.Profile != nil {
-		t.Fatalf("unexpected 1D claude me response: %+v", meAgent)
+	if meClaude.Principal.Kind != "human" || meClaude.Actor.Handle != "claude" || meClaude.Actor.DisplayName != "Claude" || meClaude.Actor.Profile != nil {
+		t.Fatalf("unexpected 1D claude me response: %+v", meClaude)
 	}
 
 	out, _ = human.mustOK("actors")
@@ -204,7 +214,7 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 	futureDue := now.Add(48 * time.Hour).Format(time.RFC3339)
 
 	var t1 Task
-	agent.mustJSON(&t1, "task", "create",
+	claude.mustJSON(&t1, "task", "create",
 		"--project", "CLI",
 		"--title", "Parent task",
 		"--description", "Main root task",
@@ -213,7 +223,7 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 		"--due-at", futureDue,
 		"--label", "bug",
 	)
-	if t1.ReadableID != "TASK-1" || t1.CreatedBy != meAgent.Actor.ID {
+	if t1.ReadableID != "TASK-1" || t1.CreatedBy != meClaude.Actor.ID {
 		t.Fatalf("unexpected TASK-1: %+v", t1)
 	}
 
@@ -362,16 +372,16 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 
 	// 6. task comment, comment-edit, comment-delete, events, wait
 	var cmtEv Event
-	agent.mustJSON(&cmtEv, "task", "comment", "TASK-1", "--body", "Agent comment")
+	claude.mustJSON(&cmtEv, "task", "comment", "TASK-1", "--body", "Claude comment")
 	if cmtEv.Type != "comment.created" {
 		t.Fatalf("comment event unexpected: %+v", cmtEv)
 	}
 	var editedEv Event
-	agent.mustJSON(&editedEv, "task", "comment-edit", "TASK-1", "--event-id", strconv.FormatInt(cmtEv.ID, 10), "--body", "Agent comment edited")
+	claude.mustJSON(&editedEv, "task", "comment-edit", "TASK-1", "--event-id", strconv.FormatInt(cmtEv.ID, 10), "--body", "Claude comment edited")
 	if editedEv.EditedAt == nil {
 		t.Fatalf("expected edited_at set: %+v", editedEv)
 	}
-	out, _ = agent.mustOK("task", "comment-delete", "TASK-1", "--event-id", strconv.FormatInt(cmtEv.ID, 10))
+	out, _ = claude.mustOK("task", "comment-delete", "TASK-1", "--event-id", strconv.FormatInt(cmtEv.ID, 10))
 	if !strings.Contains(out, fmt.Sprintf("deleted comment %d on TASK-1", cmtEv.ID)) {
 		t.Fatalf("comment-delete output = %q", out)
 	}

@@ -37,21 +37,21 @@ use `If-Match` / OCC or `Idempotency-Key`.
 ```bash
 # Upsert
 curl -sS -X POST "$CONVENE_URL/api/v1/external-refs" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"entity_type":"task","entity_id":"TASK-1","provider":"github","external_id":"org/repo#42","external_url":"https://github.com/org/repo/pull/42","metadata":{"pr":42}}'
 
 # Lookup
 curl -sS -X POST "$CONVENE_URL/api/v1/external-refs/lookup" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"provider":"github","external_id":"org/repo#42","entity_type":"task"}'
 
 # Query all refs for an entity
 curl -sS -X POST "$CONVENE_URL/api/v1/external-refs/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"entity_type":"task","entity_id":"TASK-1"}'
 
 # Delete a link
 curl -sS -X DELETE "$CONVENE_URL/api/v1/external-refs" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"entity_type":"task","entity_id":"TASK-1","provider":"github","external_id":"org/repo#42"}'
 ```

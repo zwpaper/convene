@@ -26,7 +26,7 @@ Read [`conventions.md`](conventions.md) for task refs, OCC, and idempotency firs
   `/wait` and `/events/query` instead of issuing a separate read.
 - `created_by_actor` / `updated_by_actor` / `assignee_actor` inline the relevant actors as
   `ActorSummary` objects (`{id, principal_id, kind, handle, display_name, profile, via, avatar_url}`).
-  `kind` is `"human"` or `"agent"` (`profile` and `via` are `null` under 1D identity);
+  `kind` is `"human"` (`profile` and `via` are `null` under 1D identity);
   `assignee_actor` is always present (`null` when unassigned), the other two are omitted when
   unresolvable.
 - `labels`, `dependencies`, `dependents`, `external_refs`, `subtasks` are omitted unless requested
@@ -65,7 +65,7 @@ Attribution fields (`created_by`, `updated_by`, `actor_id`) in the body are **ig
 
 ```bash
 curl -sS -D - -X POST "$CONVENE_URL/api/v1/tasks" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: create-task-001' \
   -d '{"project_id":"CONV","title":"Ship the HTTP docs","priority":1,"labels":["docs"]}'
 # -> 201 Created, ETag: "v1"
@@ -109,7 +109,7 @@ Soft-deleted tasks are always hidden unless `include_deleted` is set.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"project_id":"CONV","statuses":["todo","in_progress"],"assignee_me":true,"ready":true,"tz":"Europe/Berlin","include":["subtasks"],"sort":"priority:desc","limit":50}'
 ```
 
@@ -123,7 +123,8 @@ summaries and `last_event_id`. Follow `next_cursor` by echoing it back as `"curs
 Capture the `ETag` — you need it for the next mutation.
 
 ```bash
-curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" -H "X-Actor-Profile: $CONVENE_ACTOR"
+curl -sS -D - "$CONVENE_URL/api/v1/tasks/TASK-1" \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 # ETag: "v3"
 ```
 
@@ -142,7 +143,7 @@ All fields optional; omitted fields are unchanged: `parent_task_id` (send `null`
 
 ```bash
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v3"' -d '{"status":"in_progress"}'
 ```
 
@@ -153,7 +154,7 @@ subsequent reads return `404`.
 
 ```bash
 curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v4"'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v4"'
 ```
 
 ## Task actions
@@ -182,26 +183,26 @@ task must currently be deleted (`409 conflict` otherwise).
 ```bash
 # Complete / reopen
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/complete" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v4"' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v4"' -d '{}'
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/reopen" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v5"' -d '{"status":"todo"}'
 
 # Assign / unassign
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/assign" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v6"' -d '{"me":true}'
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/unassign" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v7"' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v7"' -d '{}'
 
 # Move — reorder and/or change status; anchor relative to a sibling
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/move" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'If-Match: "v8"' -d '{"status":"todo","after":"TASK-2"}'
 
 # Restore a soft-deleted task
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/restore" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'If-Match: "v9"' -d '{}'
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'If-Match: "v9"' -d '{}'
 ```
 
 ## Subtasks
@@ -226,7 +227,7 @@ where a failed item carries `error` (`{status, code, title, detail, hint?, detai
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/bulk/complete" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"items":[{"ref":"TASK-1","if_match":"v4"},{"ref":"TASK-2","if_match":"v2"}]}'
 ```
 
@@ -243,11 +244,11 @@ is emitted. Labels named in the request are created if they do not exist.
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/labels" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: label-add-001' -d '{"labels":["ops","docs"]}'
 
 curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/labels/ops" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```
 
 ## Task dependencies
@@ -264,12 +265,12 @@ dependency that already exists is **idempotent**: the call still returns `201`, 
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/dependencies" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: dep-add-001' -d '{"depends_on":"TASK-2"}'
 
 curl -sS "$CONVENE_URL/api/v1/tasks/TASK-1/dependencies" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 
 curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/dependencies/TASK-2" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```

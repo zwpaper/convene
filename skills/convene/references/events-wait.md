@@ -11,7 +11,7 @@
 
 `payload` is a JSON **string**. `category` ∈ `comment | activity | system`. `actor` is the inline
 `ActorSummary` (`{id, principal_id, kind, handle, display_name, profile, via, avatar_url}`; `kind`
-is `"human"` or `"agent"`, while `profile` and `via` are `null` under 1D identity). `parent_event_id` links a threaded reply to its parent
+is `"human"`, while `profile` and `via` are `null` under 1D identity). `parent_event_id` links a threaded reply to its parent
 comment; `edited_at` is stamped when a comment is edited; `deleted_at` is set when a comment is
 soft-deleted (its body is redacted to `{"body":"","deleted":true}`).
 
@@ -40,21 +40,21 @@ and `comment.deleted`.
 ```bash
 # Create
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: comment-001' \
   -d '{"body":"Started work; blocked on review."}'
 
 # Threaded reply
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/comments" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"body":"Thanks — picking this up.","parent_event_id":42}'
 
 # Edit / delete
 curl -sS -X PATCH "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"body":"Updated note."}'
 curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR"
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME"
 ```
 
 ## Event timeline
@@ -69,7 +69,7 @@ curl -sS -X DELETE "$CONVENE_URL/api/v1/tasks/TASK-1/comments/42" \
 
 ```bash
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/events/query" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"after":0,"limit":50}'
 ```
 
@@ -104,12 +104,12 @@ A dependent that is itself terminal (`done`/`cancelled`) does not receive the ev
 ```bash
 # Block up to 30s (default) for anything after event 42.
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"after":42}'
 
 # Non-blocking poll-once.
 curl -sS -X POST "$CONVENE_URL/api/v1/tasks/TASK-1/wait" \
-  -H "X-Actor-Profile: $CONVENE_ACTOR" -H 'Content-Type: application/json' \
+  -H "X-Actor-Email: $CONVENE_ACTOR_EMAIL" -H "X-Actor-Name: $CONVENE_ACTOR_NAME" -H 'Content-Type: application/json' \
   -d '{"after":42,"timeout_ms":0}'
 ```
 
