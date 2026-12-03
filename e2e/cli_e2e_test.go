@@ -122,8 +122,8 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 
 	// 2. me, actors (1D user identity switched via GIT_AUTHOR_NAME + GIT_AUTHOR_EMAIL)
 	out, _ = claude.mustOK("me")
-	if !strings.Contains(out, "actor=claude") || !strings.Contains(out, "kind=human") {
-		t.Fatalf("me text unexpected: %q", out)
+	if !strings.Contains(out, "actor=claude") || strings.Contains(out, "kind=") {
+		t.Fatalf("me text unexpected (expected no kind=): %q", out)
 	}
 	var meClaude, meHuman MeResponse
 	claude.mustJSON(&meClaude, "me")
@@ -242,6 +242,21 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 	if t2.ParentTaskID == nil || *t2.ParentTaskID != t1.ID {
 		t.Fatalf("expected child parent_task_id=%s, got %v", t1.ID, t2.ParentTaskID)
 	}
+	if t2.ParentReadableID == nil || *t2.ParentReadableID != "TASK-1" {
+		t.Fatalf("expected child parent_readable_id=TASK-1, got %v", t2.ParentReadableID)
+	}
+
+	// Shorthand `convene task 2` shows parent=TASK-1
+	out, _ = human.mustOK("task", "2")
+	if !strings.Contains(out, "parent=TASK-1") {
+		t.Fatalf("`convene task 2` expected parent=TASK-1, got:\n%s", out)
+	}
+
+	// `convene task list` indents TASK-2 under TASK-1 with └─
+	out, _ = human.mustOK("task", "list", "--project", "CLI", "--sort", "number:asc")
+	if !strings.Contains(out, "\n  └─ TASK-2\t") {
+		t.Fatalf("`convene task list` expected TASK-2 indented under TASK-1, got:\n%s", out)
+	}
 
 	var t3Deferred Task
 	human.mustJSON(&t3Deferred, "task", "create",
@@ -302,7 +317,7 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("task edit output = %q", out)
 	}
 	out, _ = human.mustOK("task", "assign", "TASK-1", "--assignee", meHuman.Actor.ID)
-	if !strings.Contains(out, meHuman.Actor.ID) {
+	if !strings.Contains(out, "assignee=@"+meHuman.Actor.Handle) {
 		t.Fatalf("task assign output = %q", out)
 	}
 	out, _ = human.mustOK("task", "unassign", "TASK-1")
@@ -314,15 +329,24 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 		t.Fatalf("task move output = %q", out)
 	}
 
-	// board command shows grouped Kanban columns
+	// board command shows grouped Kanban columns (cross-column subtask tagged with parent:TASK-1)
 	out, _ = human.mustOK("board", "--project", "CLI")
 	if !strings.Contains(out, "== Backlog") ||
 		!strings.Contains(out, "== Todo (1) ==") ||
 		!strings.Contains(out, "== In Progress (1) ==") ||
 		!strings.Contains(out, "== Done (0) ==") ||
-		!strings.Contains(out, "Parent task edited") {
+		!strings.Contains(out, "Parent task edited") ||
+		!strings.Contains(out, "parent:TASK-1") {
 		t.Fatalf("board output unexpected:\n%s", out)
 	}
+
+	// Move TASK-1 back to todo briefly to verify same-column subtask indentation on board
+	human.mustOK("task", "move", "TASK-1", "--status", "todo")
+	out, _ = human.mustOK("board", "--project", "CLI")
+	if !strings.Contains(out, "    └─ TASK-2") {
+		t.Fatalf("board expected same-column subtask indented '    └─ TASK-2', got:\n%s", out)
+	}
+	human.mustOK("task", "move", "TASK-1", "--status", "in_progress")
 
 	out, _ = human.mustOK("task", "complete", "TASK-1")
 	if !strings.Contains(out, "[done]") {
@@ -392,6 +416,10 @@ func TestCLI_DirectSQLiteFullLifecycleRealBinary(t *testing.T) {
 	human.mustJSON(&evList, "task", "events", "TASK-1", "--after", "0")
 	if len(evList.Events) == 0 {
 		t.Fatalf("expected non-empty events for TASK-1")
+	}
+	out, _ = human.mustOK("task", "events", "TASK-1", "--after", "0")
+	if !strings.Contains(out, "actor=@") {
+		t.Fatalf("expected actor=@<handle> in task events text output:\n%s", out)
 	}
 	lastEventID := evList.Events[len(evList.Events)-1].ID
 

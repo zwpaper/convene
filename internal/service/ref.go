@@ -139,36 +139,37 @@ func eventToView(ev sqlcgen.Event, actors map[string]ActorSummary) EventView {
 // TaskView is the API-facing task representation enriched with ReadableID, IsBlocked,
 // inline ActorSummary fields, LastEventID, and optional included collections.
 type TaskView struct {
-	ID             string                `json:"id"`
-	Number         int64                 `json:"number"`
-	ReadableID     string                `json:"readable_id"`
-	ProjectID      string                `json:"project_id"`
-	ParentTaskID   *string               `json:"parent_task_id"`
-	Title          string                `json:"title"`
-	Description    string                `json:"description"`
-	Status         string                `json:"status"`
-	Priority       int64                 `json:"priority"`
-	AssigneeID     *string               `json:"assignee_id"`
-	DueAt          *int64                `json:"due_at"`
-	StartAt        *int64                `json:"start_at"`
-	Position       float64               `json:"position"`
-	Version        int64                 `json:"version"`
-	CreatedBy      string                `json:"created_by"`
-	UpdatedBy      string                `json:"updated_by"`
-	CreatedAt      int64                 `json:"created_at"`
-	UpdatedAt      int64                 `json:"updated_at"`
-	CompletedAt    *int64                `json:"completed_at"`
-	DeletedAt      *int64                `json:"deleted_at,omitempty"`
-	IsBlocked      bool                  `json:"is_blocked"`
-	LastEventID    int64                 `json:"last_event_id"`
-	CreatedByActor *ActorSummary         `json:"created_by_actor,omitempty"`
-	UpdatedByActor *ActorSummary         `json:"updated_by_actor,omitempty"`
-	AssigneeActor  *ActorSummary         `json:"assignee_actor"`
-	Labels         []sqlcgen.Label       `json:"labels,omitzero"`
-	Dependencies   []TaskView            `json:"dependencies,omitzero"`
-	Dependents     []TaskView            `json:"dependents,omitzero"`
-	ExternalRefs   []sqlcgen.ExternalRef `json:"external_refs,omitzero"`
-	Subtasks       []TaskView            `json:"subtasks,omitzero"`
+	ID               string                `json:"id"`
+	Number           int64                 `json:"number"`
+	ReadableID       string                `json:"readable_id"`
+	ProjectID        string                `json:"project_id"`
+	ParentTaskID     *string               `json:"parent_task_id"`
+	ParentReadableID *string               `json:"parent_readable_id,omitempty"`
+	Title            string                `json:"title"`
+	Description      string                `json:"description"`
+	Status           string                `json:"status"`
+	Priority         int64                 `json:"priority"`
+	AssigneeID       *string               `json:"assignee_id"`
+	DueAt            *int64                `json:"due_at"`
+	StartAt          *int64                `json:"start_at"`
+	Position         float64               `json:"position"`
+	Version          int64                 `json:"version"`
+	CreatedBy        string                `json:"created_by"`
+	UpdatedBy        string                `json:"updated_by"`
+	CreatedAt        int64                 `json:"created_at"`
+	UpdatedAt        int64                 `json:"updated_at"`
+	CompletedAt      *int64                `json:"completed_at"`
+	DeletedAt        *int64                `json:"deleted_at,omitempty"`
+	IsBlocked        bool                  `json:"is_blocked"`
+	LastEventID      int64                 `json:"last_event_id"`
+	CreatedByActor   *ActorSummary         `json:"created_by_actor,omitempty"`
+	UpdatedByActor   *ActorSummary         `json:"updated_by_actor,omitempty"`
+	AssigneeActor    *ActorSummary         `json:"assignee_actor"`
+	Labels           []sqlcgen.Label       `json:"labels,omitzero"`
+	Dependencies     []TaskView            `json:"dependencies,omitzero"`
+	Dependents       []TaskView            `json:"dependents,omitzero"`
+	ExternalRefs     []sqlcgen.ExternalRef `json:"external_refs,omitzero"`
+	Subtasks         []TaskView            `json:"subtasks,omitzero"`
 }
 
 // MarshalJSON omits optional include slices when nil (not requested), while preserving
@@ -306,6 +307,62 @@ func enrichTaskViewsActors(ctx context.Context, q *sqlcgen.Queries, views []Task
 		return err
 	}
 	applyActorsToTaskViews(views, actors)
+	return nil
+}
+
+func collectParentTaskIDs(views []TaskView, out *[]string) {
+	for i := range views {
+		v := &views[i]
+		if v.ParentTaskID != nil && *v.ParentTaskID != "" {
+			*out = append(*out, *v.ParentTaskID)
+		}
+		if len(v.Dependencies) > 0 {
+			collectParentTaskIDs(v.Dependencies, out)
+		}
+		if len(v.Dependents) > 0 {
+			collectParentTaskIDs(v.Dependents, out)
+		}
+		if len(v.Subtasks) > 0 {
+			collectParentTaskIDs(v.Subtasks, out)
+		}
+	}
+}
+
+func applyParentReadableIDs(views []TaskView, numbers map[string]int64) {
+	for i := range views {
+		v := &views[i]
+		if v.ParentTaskID != nil && *v.ParentTaskID != "" {
+			if num, ok := numbers[*v.ParentTaskID]; ok {
+				readable := fmt.Sprintf("TASK-%d", num)
+				v.ParentReadableID = &readable
+			}
+		}
+		if len(v.Dependencies) > 0 {
+			applyParentReadableIDs(v.Dependencies, numbers)
+		}
+		if len(v.Dependents) > 0 {
+			applyParentReadableIDs(v.Dependents, numbers)
+		}
+		if len(v.Subtasks) > 0 {
+			applyParentReadableIDs(v.Subtasks, numbers)
+		}
+	}
+}
+
+func enrichTaskViewsParentReadableIDs(ctx context.Context, st *store.Store, views []TaskView) error {
+	if len(views) == 0 {
+		return nil
+	}
+	var ids []string
+	collectParentTaskIDs(views, &ids)
+	if len(ids) == 0 {
+		return nil
+	}
+	numbers, err := st.GetTaskNumbersByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	applyParentReadableIDs(views, numbers)
 	return nil
 }
 

@@ -54,6 +54,37 @@ func GetActorDetailsMap(ctx context.Context, q *sqlcgen.Queries, actorIDs []stri
 	return out, nil
 }
 
+// GetTaskNumbersByIDs batch-loads task numbers for the given task IDs (including soft-deleted tasks).
+func (s *Store) GetTaskNumbersByIDs(ctx context.Context, ids []string) (map[string]int64, error) {
+	unique := dedupNonEmpty(ids)
+	out := make(map[string]int64, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	inClause, args := makeInPlaceholders(unique)
+	query := fmt.Sprintf(`SELECT id, number FROM tasks WHERE id IN (%s)`, inClause)
+
+	rows, err := s.ReadDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: batch get task numbers: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+		var num int64
+		if err := rows.Scan(&id, &num); err != nil {
+			return nil, fmt.Errorf("store: scan task number: %w", err)
+		}
+		out[id] = num
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate task numbers: %w", err)
+	}
+	return out, nil
+}
+
 // GetLatestTaskEventIDs batch-loads MAX(id) from events for each task ID.
 func (s *Store) GetLatestTaskEventIDs(ctx context.Context, taskIDs []string) (map[string]int64, error) {
 	unique := dedupNonEmpty(taskIDs)

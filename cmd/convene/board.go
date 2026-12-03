@@ -100,9 +100,19 @@ func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			fmt.Fprintln(stdout, "  (empty)")
 			continue
 		}
-		for _, t := range col.Tasks {
+		for _, item := range orderTasksHierarchy(col.Tasks) {
+			t := item.Task
+			prefix := "  "
+			if item.Depth > 0 {
+				prefix = "  " + strings.Repeat("  ", item.Depth) + "└─ "
+			}
 			var tags []string
 			tags = append(tags, fmt.Sprintf("p%d", t.Priority))
+			if item.ParentOutsideSet {
+				if pRef := formatTaskParentRef(t); pRef != "" {
+					tags = append(tags, "parent:"+pRef)
+				}
+			}
 			if t.AssigneeActor != nil && t.AssigneeActor.Handle != "" {
 				tags = append(tags, "@"+t.AssigneeActor.Handle)
 			} else if t.AssigneeID != nil && *t.AssigneeID != "" {
@@ -111,7 +121,7 @@ func runBoard(ctx context.Context, opts *cliOptions, args []string, stdout, stde
 			if t.IsBlocked {
 				tags = append(tags, "BLOCKED")
 			}
-			fmt.Fprintf(stdout, "  %-8s [%s] %s\n", t.ReadableID, strings.Join(tags, " "), t.Title)
+			fmt.Fprintf(stdout, "%s%-8s [%s] %s\n", prefix, t.ReadableID, strings.Join(tags, " "), t.Title)
 		}
 	}
 	return 0

@@ -282,12 +282,15 @@ func (s *Service) CreateTask(ctx context.Context, caller identity.Caller, input 
 		}
 
 		var parentTaskID *string
+		var parentReadableID *string
 		if input.ParentTaskID != nil && strings.TrimSpace(*input.ParentTaskID) != "" {
 			parent, err := s.resolveTask(ctx, q, *input.ParentTaskID)
 			if err != nil {
 				return err
 			}
 			parentTaskID = &parent.ID
+			pr := fmt.Sprintf("TASK-%d", parent.Number)
+			parentReadableID = &pr
 		}
 
 		if assigneePtr != nil {
@@ -385,6 +388,7 @@ func (s *Service) CreateTask(ctx context.Context, caller identity.Caller, input 
 		}
 
 		createdView = taskToView(task, false)
+		createdView.ParentReadableID = parentReadableID
 		createdView.LastEventID = createdEv.ID
 		if len(attachedLabels) > 0 {
 			createdView.Labels = attachedLabels
@@ -532,6 +536,9 @@ func (s *Service) GetTask(ctx context.Context, ref string, includes ...string) (
 
 	views := []TaskView{view}
 	if err := enrichTaskViewsActors(ctx, rq, views); err != nil {
+		return TaskView{}, err
+	}
+	if err := enrichTaskViewsParentReadableIDs(ctx, s.store, views); err != nil {
 		return TaskView{}, err
 	}
 	return views[0], nil
@@ -683,6 +690,9 @@ func (s *Service) QueryTasks(ctx context.Context, caller identity.Caller, input 
 		}
 
 		if err := enrichTaskViewsActors(ctx, rq, views); err != nil {
+			return TaskQueryResult{}, err
+		}
+		if err := enrichTaskViewsParentReadableIDs(ctx, s.store, views); err != nil {
 			return TaskQueryResult{}, err
 		}
 	}
@@ -2183,6 +2193,15 @@ func (s *Service) WaitForTaskEvents(ctx context.Context, ref string, afterEventI
 
 func buildEnrichedSingleTaskView(ctx context.Context, q *sqlcgen.Queries, t sqlcgen.Task, isBlocked bool) (TaskView, error) {
 	view := taskToView(t, isBlocked)
+	if t.ParentTaskID != nil && *t.ParentTaskID != "" {
+		parent, err := q.GetTaskByIDIncludeDeleted(ctx, *t.ParentTaskID)
+		if err == nil {
+			readable := fmt.Sprintf("TASK-%d", parent.Number)
+			view.ParentReadableID = &readable
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return TaskView{}, err
+		}
+	}
 	tid := t.ID
 	latestID, err := q.GetLatestTaskEventID(ctx, &tid)
 	if err != nil {

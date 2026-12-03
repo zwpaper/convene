@@ -1,4 +1,4 @@
-import { Bot, Clock, Lock, User } from 'lucide-react';
+import { Clock, Lock, User } from 'lucide-react';
 import type { ActorSummary, Label, TaskStatus } from '@/lib/types';
 import { cn, getInitials, PRIORITY_META } from '@/lib/utils';
 import { Badge } from './ui/badge';
@@ -229,7 +229,6 @@ export function ActorChip({
     );
   }
 
-  const isAgent = actor.kind === 'agent';
   const avatarSize = size === 'xs' ? 'h-4 w-4 text-[9px]' : 'h-5 w-5 text-[10px]';
 
   return (
@@ -243,18 +242,11 @@ export function ActorChip({
       ) : (
         <span
           className={cn(
-            'inline-flex items-center justify-center rounded-full font-semibold shrink-0',
-            avatarSize,
-            isAgent
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-              : 'bg-black/8 dark:bg-white/12 text-[var(--text-secondary)]'
+            'inline-flex items-center justify-center rounded-full font-semibold shrink-0 bg-black/8 dark:bg-white/12 text-[var(--text-secondary)]',
+            avatarSize
           )}
         >
-          {isAgent ? (
-            <Bot className={size === 'xs' ? 'h-2.5 w-2.5' : 'h-3 w-3'} />
-          ) : (
-            getInitials(actor.display_name || actor.handle)
-          )}
+          {getInitials(actor.display_name || actor.handle)}
         </span>
       )}
       <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">

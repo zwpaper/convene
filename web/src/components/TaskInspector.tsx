@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -1054,7 +1053,6 @@ export function TaskInspector({
                   <div className="flex flex-col divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)]">
                     {subtasks.map((sub) => {
                       const assignee = sub.assignee_actor;
-                      const isAgent = assignee?.kind === 'agent';
                       return (
                         <button
                           key={sub.id}
@@ -1090,20 +1088,9 @@ export function TaskInspector({
                                   className="h-5 w-5 rounded-full object-cover"
                                 />
                               ) : (
-                                <span
-                                  className={cn(
-                                    'inline-flex h-5 w-5 items-center justify-center rounded-full text-[9.5px] font-semibold',
-                                    isAgent
-                                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                      : 'bg-black/8 dark:bg-white/12 text-[var(--text-secondary)]'
-                                  )}
-                                >
-                                  {isAgent ? (
-                                    <Bot className="h-3 w-3" />
-                                  ) : (
-                                    getInitials(
-                                      assignee.display_name || assignee.handle
-                                    )
+                                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-black/8 text-[9.5px] font-semibold text-[var(--text-secondary)] dark:bg-white/12">
+                                  {getInitials(
+                                    assignee.display_name || assignee.handle
                                   )}
                                 </span>
                               )}

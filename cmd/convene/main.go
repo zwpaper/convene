@@ -232,8 +232,8 @@ func runMe(ctx context.Context, opts *cliOptions, args []string, stdout, stderr 
 		}, stdout)
 	}
 
-	fmt.Fprintf(stdout, "actor=%s (%s, kind=%s) principal=%s (%s)\n",
-		app.caller.Actor.Handle, app.caller.Actor.ID, app.caller.Principal.Kind, app.caller.Principal.ExternalID, app.caller.Principal.ID)
+	fmt.Fprintf(stdout, "actor=%s (%s) email=%s id=%s\n",
+		app.caller.Actor.Handle, app.caller.Actor.DisplayName, app.caller.Principal.ExternalID, app.caller.Actor.ID)
 	return 0
 }
 
@@ -925,8 +925,8 @@ func runTask(ctx context.Context, opts *cliOptions, args []string, stdout, stder
 		if opts.output == "json" {
 			return writeJSONValue(res, stdout)
 		}
-		for _, t := range res.Tasks {
-			printTask(stdout, t)
+		for _, item := range orderTasksHierarchy(res.Tasks) {
+			printTaskListItem(stdout, item)
 		}
 		if res.HasMore {
 			fmt.Fprintf(stdout, "next_cursor=%s\n", res.NextCursor)
@@ -2046,17 +2046,111 @@ func printProject(w io.Writer, p sqlcgen.Project) {
 	fmt.Fprintf(w, "%s\t%s\t%s%s\n", p.Key, p.ID, p.Name, archived)
 }
 
+type orderedTask struct {
+	Task             service.TaskView
+	Depth            int
+	ParentOutsideSet bool
+}
+
+func orderTasksHierarchy(tasks []service.TaskView) []orderedTask {
+	if len(tasks) == 0 {
+		return nil
+	}
+	byID := make(map[string]int, len(tasks))
+	for i, t := range tasks {
+		byID[t.ID] = i
+	}
+
+	children := make(map[string][]int)
+	var roots []int
+	for i, t := range tasks {
+		if t.ParentTaskID != nil && *t.ParentTaskID != "" && *t.ParentTaskID != t.ID {
+			if _, ok := byID[*t.ParentTaskID]; ok {
+				children[*t.ParentTaskID] = append(children[*t.ParentTaskID], i)
+				continue
+			}
+		}
+		roots = append(roots, i)
+	}
+
+	out := make([]orderedTask, 0, len(tasks))
+	visited := make([]bool, len(tasks))
+	var visit func(idx int, depth int, parentOutside bool)
+	visit = func(idx int, depth int, parentOutside bool) {
+		if visited[idx] {
+			return
+		}
+		visited[idx] = true
+		t := tasks[idx]
+		out = append(out, orderedTask{
+			Task:             t,
+			Depth:            depth,
+			ParentOutsideSet: parentOutside,
+		})
+		for _, childIdx := range children[t.ID] {
+			visit(childIdx, depth+1, false)
+		}
+	}
+
+	for _, rIdx := range roots {
+		t := tasks[rIdx]
+		visit(rIdx, 0, t.ParentTaskID != nil && *t.ParentTaskID != "")
+	}
+	for i := range tasks {
+		if !visited[i] {
+			visit(i, 0, false)
+		}
+	}
+	return out
+}
+
+func formatTaskAssignee(t service.TaskView) string {
+	if t.AssigneeActor != nil && t.AssigneeActor.Handle != "" {
+		return "@" + t.AssigneeActor.Handle
+	}
+	if t.AssigneeID != nil && *t.AssigneeID != "" {
+		return *t.AssigneeID
+	}
+	return "-"
+}
+
+func formatTaskParentRef(t service.TaskView) string {
+	if t.ParentReadableID != nil && *t.ParentReadableID != "" {
+		return *t.ParentReadableID
+	}
+	if t.ParentTaskID != nil && *t.ParentTaskID != "" {
+		return *t.ParentTaskID
+	}
+	return ""
+}
+
 func printTask(w io.Writer, t service.TaskView) {
 	blocked := ""
 	if t.IsBlocked {
 		blocked = " [BLOCKED]"
 	}
-	assignee := "-"
-	if t.AssigneeID != nil {
-		assignee = *t.AssigneeID
-	}
 	fmt.Fprintf(w, "%s\t[%s]\tp%d\tv%d\tassignee=%s\t%s%s\n",
-		t.ReadableID, t.Status, t.Priority, t.Version, assignee, t.Title, blocked)
+		t.ReadableID, t.Status, t.Priority, t.Version, formatTaskAssignee(t), t.Title, blocked)
+}
+
+func printTaskListItem(w io.Writer, item orderedTask) {
+	t := item.Task
+	prefix := ""
+	if item.Depth > 0 {
+		prefix = strings.Repeat("  ", item.Depth) + "└─ "
+	}
+	parentTag := ""
+	if item.ParentOutsideSet {
+		if pRef := formatTaskParentRef(t); pRef != "" {
+			parentTag = fmt.Sprintf(" (parent=%s)", pRef)
+		}
+	}
+	blocked := ""
+	if t.IsBlocked {
+		blocked = " [BLOCKED]"
+	}
+	fmt.Fprintf(w, "%s%s\t[%s]\tp%d\tv%d\tassignee=%s\t%s%s%s\n",
+		prefix, t.ReadableID, t.Status, t.Priority, t.Version, formatTaskAssignee(t), t.Title, parentTag, blocked)
 }
 
 func parseBulkCompleteSpec(spec string) (ref string, ifMatch string) {
@@ -2078,8 +2172,8 @@ func parseBulkCompleteSpec(spec string) (ref string, ifMatch string) {
 func printTaskDetailed(w io.Writer, t service.TaskView) {
 	printTask(w, t)
 	fmt.Fprintf(w, "id=%s project=%s pos=%.2f\n", t.ID, t.ProjectID, t.Position)
-	if t.ParentTaskID != nil {
-		fmt.Fprintf(w, "parent_task_id=%s\n", *t.ParentTaskID)
+	if pRef := formatTaskParentRef(t); pRef != "" {
+		fmt.Fprintf(w, "parent=%s\n", pRef)
 	}
 	if t.Description != "" {
 		fmt.Fprintf(w, "description: %s\n", t.Description)
@@ -2120,6 +2214,10 @@ func printTaskDetailed(w io.Writer, t service.TaskView) {
 }
 
 func printEvent(w io.Writer, ev service.EventView) {
+	actor := ev.ActorID
+	if ev.Actor != nil && ev.Actor.Handle != "" {
+		actor = "@" + ev.Actor.Handle
+	}
 	fmt.Fprintf(w, "#%d\t[%s]\t%s\tactor=%s\t%s\n",
-		ev.ID, ev.Category, ev.Type, ev.ActorID, ev.Payload)
+		ev.ID, ev.Category, ev.Type, actor, ev.Payload)
 }

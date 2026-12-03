@@ -111,6 +111,14 @@ func TestConveneCLIDirectSQLiteLifecycle(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	{
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--cwd", subDir, "me"}, &out, &errBuf); code != 0 {
+			t.Fatalf("me text from subdir: code=%d err=%q", code, errBuf.String())
+		} else if !strings.Contains(out.String(), "actor=alice") || strings.Contains(out.String(), "kind=") {
+			t.Fatalf("me text unexpected: %q", out.String())
+		}
+	}
 	var alicePrincipalID, aliceActorID string
 	{
 		var out, errBuf bytes.Buffer
@@ -527,4 +535,89 @@ func TestBaseContextCancelsInFlightWaitOnShutdown(t *testing.T) {
 	}
 	<-waitDone
 	_ = httptest.NewRecorder()
+}
+
+func TestCLIDisplayPolishHierarchyAndHandles(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "display.db")
+	t.Setenv("GIT_AUTHOR_EMAIL", "alice@example.com")
+	t.Setenv("GIT_AUTHOR_NAME", "Alice")
+
+	exec := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		full := append([]string{"--db", dbPath}, args...)
+		code := run(full, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := exec("project", "create", "--key", "DSP", "--name", "Display"); code != 0 {
+		t.Fatalf("project create: %d %s", code, errStr)
+	}
+
+	// 1. convene me has no kind= in text output.
+	if code, out, errStr := exec("me"); code != 0 {
+		t.Fatalf("me: %d %s", code, errStr)
+	} else if !strings.Contains(out, "actor=alice (Alice)") || !strings.Contains(out, "email=alice@example.com") || strings.Contains(out, "kind=") {
+		t.Fatalf("me text unexpected: %q", out)
+	}
+
+	// Create parent TASK-1, subtask TASK-2 (same status todo), subtask TASK-3 (in_progress).
+	if code, _, errStr := exec("task", "create", "--project", "DSP", "--title", "Parent task", "--priority", "2"); code != 0 {
+		t.Fatalf("create TASK-1: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "DSP", "--parent", "TASK-1", "--title", "Same col child", "--priority", "1"); code != 0 {
+		t.Fatalf("create TASK-2: %d %s", code, errStr)
+	}
+	if code, _, errStr := exec("task", "create", "--project", "DSP", "--parent", "TASK-1", "--status", "in_progress", "--title", "Cross col child", "--priority", "3"); code != 0 {
+		t.Fatalf("create TASK-3: %d %s", code, errStr)
+	}
+	if code, out, errStr := exec("task", "assign", "TASK-2", "--me"); code != 0 {
+		t.Fatalf("assign TASK-2: %d %s", code, errStr)
+	} else if !strings.Contains(out, "assignee=@alice") {
+		t.Fatalf("expected assignee=@alice, got %q", out)
+	}
+
+	// 2. convene task list indents TASK-2 and TASK-3 under TASK-1 with └─ and shows @alice.
+	if code, out, errStr := exec("task", "list", "--project", "DSP", "--sort", "number:asc"); code != 0 {
+		t.Fatalf("task list: %d %s", code, errStr)
+	} else {
+		if !strings.Contains(out, "\n  └─ TASK-2\t") {
+			t.Fatalf("expected TASK-2 indented under TASK-1 with '  └─ ', got:\n%s", out)
+		}
+		if !strings.Contains(out, "assignee=@alice") {
+			t.Fatalf("expected assignee=@alice in task list, got:\n%s", out)
+		}
+	}
+
+	// When filtering out parent (status=in_progress), TASK-3 shows (parent=TASK-1).
+	if code, out, errStr := exec("task", "list", "--project", "DSP", "--status", "in_progress"); code != 0 {
+		t.Fatalf("task list filtered: %d %s", code, errStr)
+	} else if !strings.Contains(out, "(parent=TASK-1)") {
+		t.Fatalf("expected (parent=TASK-1) when parent not in slice, got:\n%s", out)
+	}
+
+	// 3. convene board indents same-column subtask TASK-2 and tags cross-column TASK-3 with parent:TASK-1.
+	if code, out, errStr := exec("board", "--project", "DSP"); code != 0 {
+		t.Fatalf("board: %d %s", code, errStr)
+	} else {
+		if !strings.Contains(out, "    └─ TASK-2") {
+			t.Fatalf("expected same-column indented '    └─ TASK-2' in board, got:\n%s", out)
+		}
+		if !strings.Contains(out, "[p3 parent:TASK-1]") {
+			t.Fatalf("expected cross-column '[p3 parent:TASK-1]' in board, got:\n%s", out)
+		}
+	}
+
+	// 4. convene task 2 shows parent=TASK-1.
+	if code, out, errStr := exec("task", "2"); code != 0 {
+		t.Fatalf("task 2: %d %s", code, errStr)
+	} else if !strings.Contains(out, "parent=TASK-1") {
+		t.Fatalf("expected parent=TASK-1 in task 2 output, got:\n%s", out)
+	}
+
+	// 5. convene task events shows actor=@alice instead of UUID.
+	if code, out, errStr := exec("task", "events", "TASK-1"); code != 0 {
+		t.Fatalf("task events: %d %s", code, errStr)
+	} else if !strings.Contains(out, "actor=@alice") {
+		t.Fatalf("expected actor=@alice in task events, got:\n%s", out)
+	}
 }

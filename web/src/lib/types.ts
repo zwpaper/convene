@@ -91,6 +91,7 @@ export interface TaskView {
   readable_id: string;
   project_id: string;
   parent_task_id: string | null;
+  parent_readable_id?: string | null;
   title: string;
   description: string;
   status: TaskStatus;
