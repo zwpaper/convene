@@ -17,6 +17,8 @@ import (
 	"github.com/zwpaper/convene/internal/store/sqlcgen"
 )
 
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -26,9 +28,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	rootFS := flag.NewFlagSet("convene", flag.ContinueOnError)
 	rootFS.SetOutput(stderr)
 	registerGlobalFlags(rootFS, &opts)
+	var showVersion bool
+	rootFS.BoolVar(&showVersion, "version", false, "Print convene version")
 
 	if err := rootFS.Parse(args); err != nil {
 		return 2
+	}
+	if showVersion {
+		fmt.Fprintln(stdout, version)
+		return 0
 	}
 	rest := rootFS.Args()
 	if len(rest) == 0 {
@@ -45,6 +53,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	subArgs := rest[1:]
 
 	switch cmd {
+	case "version", "-v", "--version":
+		fmt.Fprintln(stdout, version)
+		return 0
 	case "help", "-h", "--help":
 		printRootUsage(stdout)
 		return 0

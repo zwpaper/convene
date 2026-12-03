@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build embedded Web UI
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun run build:embed
+          touch ../internal/webui/dist/.gitkeep
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests before release
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Build release binaries
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for target in "linux amd64" "darwin arm64"; do
+            set -- $target
+            GOOS="$1"
+            GOARCH="$2"
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGE"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="-s -w -X main.version=${TAG}" \
+              -o "${STAGE}/convene" ./cmd/convene
+            cp README.md "${STAGE}/"
+            cp -R skills "${STAGE}/"
+            tar -C "$STAGE" -czf "dist/convene_${TAG}_${GOOS}_${GOARCH}.tar.gz" convene README.md skills
+            rm -rf "$STAGE"
+          done
+          (cd dist && sha256sum convene_*.tar.gz > checksums.txt)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            --title "Convene ${TAG}" \
+            --generate-notes \
+            dist/convene_*.tar.gz \
+            dist/checksums.txt
